@@ -126,16 +126,21 @@ def eject(drive: str) -> bool:
         k32.CloseHandle(h)
 
 
+def gone(drive: str, wait: int = 10) -> bool:
+    """True, sobald das Laufwerk wirklich verschwunden ist (Auswerfen kann „klappen“, ohne dass es weg ist)."""
+    for _ in range(wait):
+        if not os.path.isdir(drive + "\\.rockbox"):
+            return True
+        time.sleep(1)
+    return False
+
+
 def eject_shell(drive: str) -> bool:
     """Ausweichweg über den Explorer."""
     ps = f"(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{drive}').InvokeVerb('Eject')"
     subprocess.call(["powershell", "-NoProfile", "-Command", ps],
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for _ in range(10):
-        if not os.path.isdir(drive + "\\.rockbox"):
-            return True
-        time.sleep(1)
-    return False
+    return gone(drive)
 
 
 def single_instance():
@@ -178,30 +183,37 @@ def main():
 
     lock = single_instance()  # noqa: F841 - muss offen bleiben
     log("Wächter gestartet")
-    present, last = None, float("-inf")
+    present, last, failed, retried = None, float("-inf"), False, False
     while True:
         drive = find_drive()
-        if drive and drive != present and time.time() - last < COOLDOWN:
+        in_cooldown = time.time() - last < COOLDOWN
+        if drive and drive != present and in_cooldown and not (failed and not retried):
             # taucht direkt nach dem Auswerfen wieder auf (Dock): nicht gleich nochmal syncen
             log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
+            notify("plex2ipod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
         elif drive and drive != present:
-            log(f"iPod erkannt auf {drive}, Sync startet")
+            # nach einem Sync mit Fehlern darf innerhalb der Sperre genau ein Wiederholungs-Sync laufen
+            retried = in_cooldown
+            log(f"iPod erkannt auf {drive}, Sync startet" + (" (Wiederholung nach Fehlern)" if retried else ""))
             notify("plex2ipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
                 result = "Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc})"
                 log(result if rc == 0 else result + ", siehe Sync-Log")
+                failed = rc != 0
             except OSError as e:
                 result = "Sync konnte nicht starten"
                 log(f"{result}: {e}")
+                failed = True
             last = time.time()
-            if eject(drive) or eject_shell(drive):
+            if (eject(drive) and gone(drive)) or eject_shell(drive):
                 log("iPod ausgeworfen")
                 notify("plex2ipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
-                log("Auswerfen fehlgeschlagen (Datei noch offen?)")
-                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte im Explorer auswerfen.")
+                log("Auswerfen fehlgeschlagen, Laufwerk noch da – nächster Sync erst nach Ab- und Anstecken")
+                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte im Explorer auswerfen "
+                                    "und abstecken.")
         present = drive
         time.sleep(POLL)
 
