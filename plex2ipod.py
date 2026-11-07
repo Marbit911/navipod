@@ -61,6 +61,27 @@ BOOK_DIR = "Audiobooks"
 PODCAST_DIR = "Podcasts"
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".alac", ".wma"}
 PREFETCH = 3  # so viele Titel werden lokal vorbereitet, während der iPod schreibt
+RETRIES = 3   # so oft wird ein abgebrochener Download erneut versucht
+
+
+def fetch(s: requests.Session, url: str, dst: Path, **params):
+    """Datei streamen; bei Verbindungsabbruch oder Serverfehler (5xx/429) mit Pause neu versuchen."""
+    for attempt in range(RETRIES + 1):
+        try:
+            with s.get(url, params=params, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(dst, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+            return
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                requests.HTTPError) as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if attempt == RETRIES or (status is not None and status < 500 and status != 429):
+                raise
+            wait = 2 * 2 ** attempt  # 2, 4, 8 Sekunden
+            print(f"   Download abgebrochen, neuer Versuch {attempt + 1}/{RETRIES} in {wait} s …", flush=True)
+            time.sleep(wait)
 
 
 # ── Plex ────────────────────────────────────────────────────────────────
@@ -94,11 +115,7 @@ class Plex:
         sys.exit(f"Keine Musikbibliothek gefunden ({wanted!r}).")
 
     def download(self, path: str, dst: Path):
-        with self.s.get(self.url + path, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(dst, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
+        fetch(self.s, self.url + path, dst)
 
     def image(self, path: str) -> bytes | None:
         try:
@@ -535,11 +552,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         return ["Hörbücher: nicht genug Platz auf dem iPod"]
 
     def download(path: str, dst: Path, **params):
-        with s.get(url + path, params=params, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(dst, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
+        fetch(s, url + path, dst, **params)
 
     errors = []
     for i, (bid, ino, rel, size) in enumerate(todo, 1):
@@ -751,11 +764,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
         return errors + ["Podcasts: nicht genug Platz auf dem iPod"]
 
     def download(url: str, dst: Path):
-        with pc.s.get(url, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(dst, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
+        fetch(pc.s, url, dst)
 
     def remove(rel: str):
         p = ipod / rel
