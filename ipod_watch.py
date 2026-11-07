@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""ipod_watch: unter Windows plex2ipod starten, sobald der Rockbox-iPod angedockt wird.
+
+Läuft unsichtbar im Hintergrund (pythonw), prüft alle paar Sekunden die Laufwerke,
+startet beim Andocken einmal den kompletten Sync und wirft den iPod danach aus,
+damit Rockbox den USB-Modus verlässt. Erst nach erneutem Andocken wird wieder gesynct.
+
+  py ipod_watch.py --install     # Autostart bei der Anmeldung einrichten und Wächter starten
+  py ipod_watch.py --uninstall   # Autostart entfernen
+  py ipod_watch.py               # Wächter im Vordergrund (zum Testen)
+
+Logs: logs/watch.log und logs/sync-<Datum>.log neben diesem Skript.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import string
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LOG_DIR = HERE / "logs"
+POLL = 5          # Sekunden zwischen zwei Laufwerksprüfungen
+SETTLE = 5        # Sekunden warten nach dem Erkennen, bis das Laufwerk bereit ist
+KEEP_LOGS = 20    # so viele Sync-Logs bleiben liegen
+COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nicht wieder synct
+STARTUP_NAME = "plex2ipod-watch.pyw"
+
+
+def log(msg: str):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
+    with open(LOG_DIR / "watch.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    if sys.stdout:  # unter pythonw gibt es keine Konsole
+        print(line, flush=True)
+
+
+def find_drive() -> str | None:
+    for letter in string.ascii_uppercase[2:]:  # A:/B: überspringen
+        if os.path.isdir(f"{letter}:\\.rockbox"):
+            return f"{letter}:"
+    return None
+
+
+def run_sync() -> int:
+    """plex2ipod komplett laufen lassen, Ausgabe ins Sync-Log."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "python.exe" and (exe.parent / "pythonw.exe").exists():
+        exe = exe.parent / "pythonw.exe"  # kein Konsolenfenster
+    path = LOG_DIR / f"sync-{time.strftime('%Y-%m-%d_%H%M%S')}.log"
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    with open(path, "w", encoding="utf-8") as out:
+        rc = subprocess.call([str(exe), str(HERE / "plex2ipod.py")], cwd=HERE, env=env,
+                             stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for old in sorted(LOG_DIR.glob("sync-*.log"))[:-KEEP_LOGS]:
+        old.unlink(missing_ok=True)
+    return rc
+
+
+def eject(drive: str) -> bool:
+    """Laufwerk sperren, aushängen und auswerfen (wie „Auswerfen“ im Explorer)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                    wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                    wintypes.LPVOID]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    FSCTL_LOCK_VOLUME, FSCTL_DISMOUNT_VOLUME = 0x90018, 0x90020
+    IOCTL_STORAGE_MEDIA_REMOVAL, IOCTL_STORAGE_EJECT_MEDIA = 0x2D4804, 0x2D4808
+
+    h = k32.CreateFileW(f"\\\\.\\{drive}", 0xC0000000, 3, None, 3, 0, None)  # lesen+schreiben, geteilt
+    if h in (None, wintypes.HANDLE(-1).value):
+        return False
+    try:
+        done = wintypes.DWORD()
+
+        def ioctl(code, buf=None, size=0):
+            return k32.DeviceIoControl(h, code, buf, size, None, 0, ctypes.byref(done), None)
+
+        # Sperren klappt nur, wenn keine Datei mehr offen ist (z. B. Explorer-Fenster): kurz wiederholen
+        for _ in range(10):
+            if ioctl(FSCTL_LOCK_VOLUME):
+                break
+            time.sleep(1)
+        else:
+            return False
+        ioctl(FSCTL_DISMOUNT_VOLUME)
+        allow = ctypes.c_bool(False)
+        ioctl(IOCTL_STORAGE_MEDIA_REMOVAL, ctypes.byref(allow), 1)
+        return bool(ioctl(IOCTL_STORAGE_EJECT_MEDIA))
+    finally:
+        k32.CloseHandle(h)
+
+
+def eject_shell(drive: str) -> bool:
+    """Ausweichweg über den Explorer."""
+    ps = f"(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{drive}').InvokeVerb('Eject')"
+    subprocess.call(["powershell", "-NoProfile", "-Command", ps],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for _ in range(10):
+        if not os.path.isdir(drive + "\\.rockbox"):
+            return True
+        time.sleep(1)
+    return False
+
+
+def single_instance():
+    """Nur ein Wächter gleichzeitig; die Sperre hält, solange der Prozess läuft."""
+    import msvcrt
+    f = open(LOG_DIR / "watch.lock", "w")
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        sys.exit("Wächter läuft schon.")
+    return f
+
+
+def startup_file() -> Path:
+    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / STARTUP_NAME
+
+
+def install():
+    # .pyw im Autostart-Ordner wird bei der Anmeldung ohne Fenster von pythonw ausgeführt
+    startup_file().write_text(f"import runpy\nrunpy.run_path({str(HERE / 'ipod_watch.py')!r}, "
+                              f"run_name='__main__')\n", encoding="utf-8")
+    print(f"Autostart eingerichtet: {startup_file()}")
+    os.startfile(startup_file())
+    print("Wächter läuft. Log: " + str(LOG_DIR / "watch.log"))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="plex2ipod beim Andocken des iPods starten (Windows).")
+    ap.add_argument("--install", action="store_true", help="Autostart einrichten und Wächter starten")
+    ap.add_argument("--uninstall", action="store_true", help="Autostart entfernen")
+    args = ap.parse_args()
+    if os.name != "nt":
+        sys.exit("ipod_watch ist nur für Windows.")
+    LOG_DIR.mkdir(exist_ok=True)
+    if args.install:
+        return install()
+    if args.uninstall:
+        startup_file().unlink(missing_ok=True)
+        return print("Autostart entfernt. Ein laufender Wächter endet bei der nächsten Abmeldung.")
+
+    lock = single_instance()  # noqa: F841 - muss offen bleiben
+    log("Wächter gestartet")
+    present, last = None, float("-inf")
+    while True:
+        drive = find_drive()
+        if drive and drive != present and time.time() - last < COOLDOWN:
+            # taucht direkt nach dem Auswerfen wieder auf (Dock): nicht gleich nochmal syncen
+            log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
+        elif drive and drive != present:
+            log(f"iPod erkannt auf {drive}, Sync startet")
+            time.sleep(SETTLE)
+            try:
+                rc = run_sync()
+                log("Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc}), siehe Sync-Log")
+            except OSError as e:
+                log(f"Sync konnte nicht starten: {e}")
+            last = time.time()
+            if eject(drive) or eject_shell(drive):
+                log("iPod ausgeworfen")
+            else:
+                log("Auswerfen fehlgeschlagen (Datei noch offen?)")
+        present = drive
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    main()

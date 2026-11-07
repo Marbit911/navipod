@@ -13,7 +13,8 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
     "token": "...",
     "section": "Musik",                       # optional, Name oder ID
     "ipod_mount": "/media/marius/IPOD VON MA", # optional, sonst automatisch
-    "local_roots": {"/music": "/home/.../Music"},  # optional, Plex-Pfad -> lokal
+    "local_roots": {"/music": ["/home/.../Music", "P:\\..."]},  # optional, Plex-Pfad -> lokal
+                                               # (ein Pfad oder Liste, der erste vorhandene gilt)
     "audiobookshelf": {                          # optional, Hörbücher
       "server_url": "https://abs.example.com",
       "token": "...",                            # ABS API-Key
@@ -37,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import string
 import sys
 import tempfile
 import time
@@ -130,6 +132,12 @@ def find_ipod(cfg: dict) -> Path:
         if not p.is_dir():
             sys.exit(f"iPod nicht gefunden: {p}")
         return p
+    if os.name == "nt":
+        for letter in string.ascii_uppercase[2:]:  # A:/B: überspringen
+            p = Path(f"{letter}:/")
+            if (p / ".rockbox").is_dir():
+                return p
+        sys.exit("Kein Rockbox-iPod gefunden. Angeschlossen?")
     for base in (Path("/media") / os.environ.get("USER", ""), Path("/run/media") / os.environ.get("USER", "")):
         if base.is_dir():
             for p in base.iterdir():
@@ -162,11 +170,13 @@ def part_id(key: str) -> str:
 
 
 def local_source(part: dict, roots: dict) -> Path | None:
-    for plex_root, local_root in roots.items():
+    for plex_root, local_roots in roots.items():
         if part["file"].startswith(plex_root.rstrip("/") + "/"):
-            p = Path(local_root) / part["file"][len(plex_root.rstrip("/")) + 1:]
-            if p.is_file():
-                return p
+            # mehrere Kandidaten, damit dieselbe config.json unter Linux und Windows passt
+            for local_root in [local_roots] if isinstance(local_roots, str) else local_roots:
+                p = Path(local_root) / part["file"][len(plex_root.rstrip("/")) + 1:]
+                if p.is_file():
+                    return p
     return None
 
 
@@ -262,13 +272,13 @@ def main():
 
     if not CONFIG_PATH.exists():
         sys.exit(f"Konfiguration fehlt: {CONFIG_PATH}")
-    cfg = json.loads(CONFIG_PATH.read_text())
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     ipod = find_ipod(cfg)
     dry = args.dry_run
     print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
 
     state_path = ipod / STATE_NAME
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     state.setdefault("tracks", {})
     state.setdefault("books", {})
     state.setdefault("podcasts", {})
@@ -276,7 +286,7 @@ def main():
     def save_state():
         if not dry:
             tmp = state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(tmp, state_path)
 
     errors = []

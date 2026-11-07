@@ -73,6 +73,30 @@ auf dem iPod, bis du den Stern entfernst.
 
 Dafür muss das Log in Rockbox eingeschaltet sein: Einstellungen → Wiedergabe → Protokollierung (Logging) → An.
 
+## Windows: automatisch beim Andocken
+
+`ipod_watch.py` läuft unsichtbar im Hintergrund. Sobald der iPod (z. B. im Dock) als Laufwerk
+erscheint, startet er einmal den kompletten Sync (Musik, Hörbücher, Podcasts) und wirft den iPod danach aus.
+So verlässt Rockbox den USB-Modus, und der iPod lädt nur noch und ist spielbereit.
+
+Einrichten (einmalig, Eingabeaufforderung im Projektordner):
+
+```
+git clone https://github.com/Marbit911/plex2ipod.git
+cd plex2ipod
+py -m pip install requests mutagen
+(config.json vom Linux-Rechner hierher kopieren)
+py plex2ipod.py -n             # Probelauf mit angedocktem iPod
+py ipod_watch.py --install     # Autostart einrichten und Wächter starten
+```
+
+- `--install` legt `plex2ipod-watch.pyw` in den Autostart-Ordner (`shell:startup`). Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
+- Logs liegen in `logs\`: `watch.log` (erkannt, fertig, ausgeworfen) und pro Sync eine `sync-<Datum>.log` (die letzten 20).
+- Gesynct wird einmal pro Andocken. Taucht der iPod innerhalb von 10 Minuten nach einem Sync wieder auf, wird das übersprungen.
+- Lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
+- Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Plex, das geht auch, nur langsamer.
+- Der State liegt auf dem iPod, Linux und Windows können sich also abwechseln.
+
 ## Danach
 
 Auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
