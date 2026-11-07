@@ -39,6 +39,30 @@ def log(msg: str):
         print(line, flush=True)
 
 
+def notify(title: str, msg: str):
+    """Windows-Benachrichtigung (Toast) über PowerShell, ohne Zusatzpakete. Fehler werden nur geloggt."""
+    ps = r"""
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
+    [Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$t = $xml.GetElementsByTagName('text')
+$t.Item(0).AppendChild($xml.CreateTextNode($env:P2I_TITLE)) > $null
+$t.Item(1).AppendChild($xml.CreateTextNode($env:P2I_MSG)) > $null
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show(
+    [Windows.UI.Notifications.ToastNotification]::new($xml))
+"""
+    env = dict(os.environ, P2I_TITLE=title, P2I_MSG=msg)
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+                       capture_output=True, timeout=30, check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"Benachrichtigung fehlgeschlagen: {e}")
+
+
 def find_drive() -> str | None:
     for letter in string.ascii_uppercase[2:]:  # A:/B: überspringen
         if os.path.isdir(f"{letter}:\\.rockbox"):
@@ -162,17 +186,22 @@ def main():
             log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
         elif drive and drive != present:
             log(f"iPod erkannt auf {drive}, Sync startet")
+            notify("plex2ipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
-                log("Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc}), siehe Sync-Log")
+                result = "Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc})"
+                log(result if rc == 0 else result + ", siehe Sync-Log")
             except OSError as e:
-                log(f"Sync konnte nicht starten: {e}")
+                result = "Sync konnte nicht starten"
+                log(f"{result}: {e}")
             last = time.time()
             if eject(drive) or eject_shell(drive):
                 log("iPod ausgeworfen")
+                notify("plex2ipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
                 log("Auswerfen fehlgeschlagen (Datei noch offen?)")
+                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte im Explorer auswerfen.")
         present = drive
         time.sleep(POLL)
 
