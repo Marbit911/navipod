@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""plex2ipod: Plex-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
+
+Plex ist die einzige Quelle der Wahrheit: Dateien kommen vom Plex-Server
+(oder, falls vorhanden, schneller aus einem lokalen Spiegel desselben Ordners),
+und die Metadaten aus Plex (Titel, Künstler, Album, Nummer, Jahr, Genre, Cover)
+werden beim Sync in die Dateien auf dem iPod geschrieben. Die Quelldateien
+werden nie verändert.
+
+Konfiguration: config.json im selben Ordner wie dieses Skript
+  {
+    "server_url": "https://plex.example.com",
+    "token": "...",
+    "section": "Musik",                       # optional, Name oder ID
+    "ipod_mount": "/media/marius/IPOD VON MA", # optional, sonst automatisch
+    "local_roots": {"/music": "/home/.../Music"},  # optional, Plex-Pfad -> lokal
+    "audiobookshelf": {                          # optional, Hörbücher
+      "server_url": "https://abs.example.com",
+      "token": "...",                            # ABS API-Key
+      "collection": "iPod"                       # optional, Standard "iPod"
+    }
+  }
+
+Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qsl, unquote
+
+import requests
+import mutagen
+from mutagen.flac import FLAC, Picture
+from mutagen.id3 import ID3, APIC, ID3NoHeaderError
+from mutagen.mp4 import MP4, MP4Cover
+
+CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+STATE_NAME = ".plex2ipod.json"
+MUSIC_DIR = "Music"
+PLAYLIST_DIR = "Playlists"
+BOOK_DIR = "Audiobooks"
+AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".alac", ".wma"}
+PREFETCH = 3  # so viele Titel werden lokal vorbereitet, während der iPod schreibt
+
+
+# ── Plex ────────────────────────────────────────────────────────────────
+
+class Plex:
+    def __init__(self, url: str, token: str):
+        self.url = url.rstrip("/")
+        self.s = requests.Session()
+        self.s.headers.update({"Accept": "application/json", "X-Plex-Token": token})
+
+    def get(self, path: str, **params) -> dict:
+        r = self.s.get(self.url + path, params=params, timeout=60)
+        r.raise_for_status()
+        return r.json()["MediaContainer"]
+
+    def paged(self, path: str, **params) -> list[dict]:
+        out, start, size = [], 0, 500
+        while True:
+            mc = self.get(path, **params, **{"X-Plex-Container-Start": start,
+                                             "X-Plex-Container-Size": size})
+            items = mc.get("Metadata", [])
+            out += items
+            start += len(items)
+            if not items or start >= mc.get("totalSize", start):
+                return out
+
+    def section_key(self, wanted) -> str:
+        for d in self.get("/library/sections").get("Directory", []):
+            if d["type"] == "artist" and (wanted is None or str(wanted) in (d["key"], d["title"])):
+                return d["key"]
+        sys.exit(f"Keine Musikbibliothek gefunden ({wanted!r}).")
+
+    def download(self, path: str, dst: Path):
+        with self.s.get(self.url + path, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(dst, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+
+    def image(self, path: str) -> bytes | None:
+        try:
+            r = self.s.get(self.url + "/photo/:/transcode",
+                           params={"url": path, "width": 500, "height": 500, "minSize": 1},
+                           headers={"Accept": "image/jpeg"}, timeout=60)
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException:
+            return None
+
+
+def smart_items(plex: Plex, playlist: dict, section: str) -> list[str]:
+    meta = plex.get(f"/playlists/{playlist['ratingKey']}").get("Metadata", [{}])[0]
+    content = unquote(meta.get("content", "").partition("/directory/")[2])
+    if not content.startswith("/library/sections/"):
+        return []
+    path, _, query = re.sub(r"^/library/sections/\d+", f"/library/sections/{section}", content).partition("?")
+    try:
+        items = plex.get(path, **dict(parse_qsl(query))).get("Metadata", [])
+    except requests.HTTPError:
+        return []
+    return [i["ratingKey"] for i in items]
+
+
+# ── Helpers ─────────────────────────────────────────────────────────────
+
+def find_ipod(cfg: dict) -> Path:
+    if cfg.get("ipod_mount"):
+        p = Path(cfg["ipod_mount"])
+        if not p.is_dir():
+            sys.exit(f"iPod nicht gefunden: {p}")
+        return p
+    for base in (Path("/media") / os.environ.get("USER", ""), Path("/run/media") / os.environ.get("USER", "")):
+        if base.is_dir():
+            for p in base.iterdir():
+                if (p / ".rockbox").is_dir():
+                    return p
+    sys.exit("Kein Rockbox-iPod gefunden. Angeschlossen und gemountet?")
+
+
+def safe(name: str) -> str:
+    """Dateinamen-tauglich für FAT32."""
+    bad = '<>:"/\\|?*'
+    name = "".join("_" if c in bad or ord(c) < 32 else c for c in name).strip().rstrip(".")
+    return name or "_"
+
+
+def target_rel(track: dict, part: dict) -> str:
+    """Pfad auf dem iPod: Music/<Album-Künstler>/<Album>/<NN Titel>.<ext> (aus Plex-Metadaten)."""
+    ext = Path(part["file"]).suffix.lower() or "." + part.get("container", "mp3")
+    disc = track.get("parentIndex") or 1
+    num = track.get("index")
+    prefix = (f"{disc}-" if disc > 1 else "") + (f"{num:02d} " if num else "")
+    return "/".join([MUSIC_DIR, safe(track.get("grandparentTitle", "Unbekannt")),
+                     safe(track.get("parentTitle", "Unbekannt")),
+                     safe(prefix + track.get("title", "Unbekannt"))[:120] + ext])
+
+
+def part_id(key: str) -> str:
+    """/library/parts/<id>/<zeitstempel>/file.ext -> <id>"""
+    return key.split("/")[3]
+
+
+def local_source(part: dict, roots: dict) -> Path | None:
+    for plex_root, local_root in roots.items():
+        if part["file"].startswith(plex_root.rstrip("/") + "/"):
+            p = Path(local_root) / part["file"][len(plex_root.rstrip("/")) + 1:]
+            if p.is_file():
+                return p
+    return None
+
+
+def build_tags(track: dict, album: dict) -> dict:
+    artist = track.get("originalTitle") or track.get("grandparentTitle", "")
+    tags = {
+        "title": track.get("title", ""),
+        "artist": artist,
+        "albumartist": track.get("grandparentTitle", ""),
+        "album": track.get("parentTitle", ""),
+        "tracknumber": str(track.get("index", "")),
+        "discnumber": str(track.get("parentIndex", "")),
+        "date": str(album.get("year") or track.get("parentYear") or ""),
+        "genre": [g["tag"] for g in album.get("Genre", [])],
+    }
+    return {k: v for k, v in tags.items() if v}
+
+
+def write_tags(path: Path, tags: dict, cover: bytes | None, ext: str):
+    f = mutagen.File(path, easy=True)
+    if f is None:
+        raise ValueError("unbekanntes Format")
+    if f.tags is None:
+        f.add_tags()
+    f.delete()  # alte Tags weg, Plex gilt
+    for k, v in tags.items():
+        try:
+            f[k] = v if isinstance(v, list) else [v]
+        except (KeyError, ValueError):
+            pass
+    f.save()
+    if cover:
+        embed_cover(path, cover, ext)
+
+
+def embed_cover(path: Path, data: bytes, ext: str):
+    if ext == ".flac":
+        f = FLAC(path)
+        f.clear_pictures()
+        pic = Picture()
+        pic.type, pic.mime, pic.data = 3, "image/jpeg", data
+        f.add_picture(pic)
+        f.save()
+    elif ext == ".mp3":
+        try:
+            t = ID3(path)
+        except ID3NoHeaderError:
+            t = ID3()
+        t.delall("APIC")
+        t.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=data))
+        t.save(path)
+    elif ext in (".m4a", ".aac", ".alac"):
+        f = MP4(path)
+        f["covr"] = [MP4Cover(data, imageformat=MP4Cover.FORMAT_JPEG)]
+        f.save()
+
+
+def atomic_copy(fill, dst: Path):
+    """Erst in .part-Datei schreiben, dann umbenennen, damit nie halbe Dateien liegen bleiben."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    try:
+        fill(tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+# ── Sync ────────────────────────────────────────────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser(description="Plex-Musik auf den iPod (Rockbox) synchronisieren.")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="nur anzeigen, nichts ändern")
+    ap.add_argument("-p", "--playlist", action="append", metavar="NAME",
+                    help="nur diese Plex-Playlist(s) syncen statt der ganzen Bibliothek")
+    ap.add_argument("--delete", action="store_true",
+                    help="vom Skript kopierte Titel löschen, die nicht mehr in der Auswahl sind")
+    ap.add_argument("--prune", action="store_true",
+                    help="ALLE Audiodateien unter /Music löschen, die nicht vom Skript stammen "
+                         "(z. B. alte, doppelte Kopien)")
+    ap.add_argument("--retag", action="store_true", help="Tags aller Titel neu schreiben")
+    ap.add_argument("--only", choices=["music", "books"],
+                    help="nur Musik (Plex) oder nur Hörbücher (Audiobookshelf) syncen")
+    args = ap.parse_args()
+
+    if not CONFIG_PATH.exists():
+        sys.exit(f"Konfiguration fehlt: {CONFIG_PATH}")
+    cfg = json.loads(CONFIG_PATH.read_text())
+    ipod = find_ipod(cfg)
+    dry = args.dry_run
+    print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
+
+    state_path = ipod / STATE_NAME
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    state.setdefault("tracks", {})
+    state.setdefault("books", {})
+
+    def save_state():
+        if not dry:
+            tmp = state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+            os.replace(tmp, state_path)
+
+    errors = []
+    if args.only != "books":
+        errors += sync_music(args, cfg, ipod, state, save_state)
+    if args.only != "music":
+        if "audiobookshelf" in cfg:
+            errors += sync_books(cfg["audiobookshelf"], ipod, state, save_state, dry)
+        elif args.only == "books":
+            sys.exit("Kein \"audiobookshelf\"-Abschnitt in config.json.")
+
+    print(f"\nFertig. {len(errors)} Fehler." if errors else "\nFertig.")
+    for e in errors:
+        print("  " + e, file=sys.stderr)
+    sys.exit(1 if errors else 0)
+
+
+def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str]:
+    plex = Plex(cfg["server_url"], cfg["token"])
+    roots = cfg.get("local_roots", {})
+    dry = args.dry_run
+    known = state["tracks"]
+    print("\n── Musik (Plex) ──")
+
+    # Auswahl aus Plex holen
+    section = plex.section_key(cfg.get("section"))
+    all_tracks = {t["ratingKey"]: t for t in plex.paged(f"/library/sections/{section}/all", type=10)}
+    albums = {a["ratingKey"]: a for a in plex.paged(f"/library/sections/{section}/all", type=9)}
+    playlists = [p for p in plex.get("/playlists", playlistType="audio").get("Metadata", [])]
+    pl_items = {}
+    for p in playlists:
+        try:
+            pl_items[p["title"]] = [i["ratingKey"] for i in plex.paged(f"/playlists/{p['ratingKey']}/items")]
+        except requests.HTTPError:
+            # Smart-Playlists, die noch auf eine gelöschte Bibliothek zeigen, liefern 500:
+            # Filter selbst gegen die aktuelle Bibliothek auswerten.
+            pl_items[p["title"]] = smart_items(plex, p, section)
+
+    if args.playlist:
+        missing = [n for n in args.playlist if n not in pl_items]
+        if missing:
+            sys.exit(f"Playlist(s) nicht gefunden: {', '.join(missing)}\n"
+                     f"Vorhanden: {', '.join(pl_items)}")
+        wanted = {k for n in args.playlist for k in pl_items[n] if k in all_tracks}
+    else:
+        wanted = set(all_tracks)
+
+    # Plan
+    plan, retag = [], []
+    for key in sorted(wanted, key=lambda k: target_rel(all_tracks[k], all_tracks[k]["Media"][0]["Part"][0])):
+        t = all_tracks[key]
+        part = t["Media"][0]["Part"][0]
+        album = albums.get(t.get("parentRatingKey"), {})
+        rel = target_rel(t, part)
+        tags = build_tags(t, album)
+        tag_hash = hashlib.sha1(json.dumps([tags, album.get("thumb") or t.get("parentThumb")],
+                                           sort_keys=True).encode()).hexdigest()
+        prev = known.get(key)
+        dst = ipod / rel
+        # Part-Key enthält einen Zeitstempel, der sich bei jedem Plex-Scan ändert: nur die ID vergleichen
+        if not dst.exists() or not prev or part_id(prev["part"]) != part_id(part["key"]) or prev["path"] != rel:
+            plan.append((key, t, part, rel, tags, tag_hash))
+        elif args.retag or prev.get("tags") != tag_hash:
+            retag.append((key, t, part, rel, tags, tag_hash))
+
+    stale = [k for k in known if k not in wanted] if args.delete else []
+    # Umbenannte Titel: alte Datei gehört weg, sobald die neue liegt
+    moved = [known[k]["path"] for k, _, _, rel, *_ in plan if k in known and known[k]["path"] != rel]
+
+    total = sum(p[2].get("size", 0) for p in plan)
+    free = shutil.disk_usage(ipod).free
+    print(f"Plex: {len(all_tracks)} Titel, Auswahl: {len(wanted)}")
+    print(f"Zu kopieren: {len(plan)} ({human(total)}), nur Tags: {len(retag)}, "
+          f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
+    if total > free:
+        sys.exit("Nicht genug Platz auf dem iPod.")
+
+    covers: dict[str, bytes | None] = {}
+
+    def cover_for(t: dict) -> bytes | None:
+        thumb = albums.get(t.get("parentRatingKey"), {}).get("thumb") or t.get("parentThumb")
+        if not thumb:
+            return None
+        if thumb not in covers:
+            covers[thumb] = plex.image(thumb)
+        return covers[thumb]
+
+    def prepare(stage: str, t: dict, part: dict, rel: str, tags: dict) -> tuple[Path, bytes | None]:
+        """Titel lokal holen und taggen (läuft parallel), damit der iPod nur noch einmal am Stück schreibt."""
+        fd, name = tempfile.mkstemp(suffix=Path(rel).suffix, dir=stage)
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            src = local_source(part, roots)
+            if src:
+                shutil.copyfile(src, tmp)
+            else:
+                plex.download(part["key"], tmp)
+            cover = cover_for(t)
+            write_tags(tmp, tags, cover, tmp.suffix.lower())
+            return tmp, cover
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    errors = []
+    done_bytes, t0 = 0, time.time()
+    # Pool zuletzt schließen, damit laufende Vorbereitungen fertig sind, bevor stage gelöscht wird
+    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
+        upcoming, pending = iter(plan), deque()
+
+        def refill():
+            while len(pending) < PREFETCH and (item := next(upcoming, None)):
+                _, t, part, rel, tags, _ = item
+                pending.append(pool.submit(prepare, stage, t, part, rel, tags))
+
+        for i, (key, t, part, rel, tags, tag_hash) in enumerate(plan + retag, 1):
+            dst = ipod / rel
+            is_copy = i <= len(plan)
+            label = f"[{i}/{len(plan) + len(retag)}] {'kopiere' if is_copy else 'Tags  '} {rel[len(MUSIC_DIR) + 1:]}"
+            print(label, flush=True)
+            if dry:
+                continue
+            try:
+                if is_copy:
+                    refill()
+                    local, cover = pending.popleft().result()
+                    refill()
+                    try:
+                        atomic_copy(lambda tmp: shutil.copyfile(local, tmp), dst)
+                    finally:
+                        local.unlink(missing_ok=True)
+                    done_bytes += part.get("size", 0)
+                else:
+                    cover = cover_for(t)
+                    write_tags(dst, tags, cover, dst.suffix.lower())
+                if cover and not (dst.parent / "cover.jpg").exists():
+                    (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
+                known[key] = {"path": rel, "part": part["key"], "tags": tag_hash}
+                if i % 10 == 0:
+                    save_state()
+                    rate = done_bytes / max(time.time() - t0, 1)
+                    print(f"   … {human(done_bytes)} von {human(total)} ({human(rate)}/s)", flush=True)
+            except (OSError, requests.RequestException, mutagen.MutagenError, ValueError) as e:
+                errors.append(f"{rel}: {e}")
+                print(f"   FEHLER: {e}", file=sys.stderr)
+    save_state()
+
+    def remove(rel: str):
+        p = ipod / rel
+        print(f"lösche {rel}")
+        if not dry and p.exists():
+            p.unlink()
+            for d in (p.parent, p.parent.parent):
+                try:
+                    if all(x.name == "cover.jpg" for x in d.iterdir()):
+                        shutil.rmtree(d)
+                except OSError:
+                    pass
+
+    for rel in moved:
+        remove(rel)
+    for key in stale:
+        remove(known.pop(key)["path"])
+
+    if args.prune:
+        managed = {v["path"] for v in known.values()}
+        extra = [p for p in (ipod / MUSIC_DIR).rglob("*")
+                 if p.is_file() and p.suffix.lower() in AUDIO_EXT
+                 and p.relative_to(ipod).as_posix() not in managed]
+        print(f"Prune: {len(extra)} fremde Audiodateien unter /{MUSIC_DIR}")
+        for p in extra:
+            remove(p.relative_to(ipod).as_posix())
+    save_state()
+
+    # Playlists als .m3u8 für Rockbox
+    if not dry:
+        (ipod / PLAYLIST_DIR).mkdir(exist_ok=True)
+    for title, keys in pl_items.items():
+        paths = [known[k]["path"] for k in keys if k in known]
+        if not paths:
+            continue
+        print(f"Playlist: {title} ({len(paths)} Titel)")
+        if not dry:
+            lines = ["#EXTM3U"]
+            for k in keys:
+                if k in known:
+                    t = all_tracks[k]
+                    lines.append(f"#EXTINF:{t.get('duration', 0) // 1000},"
+                                 f"{t.get('originalTitle') or t.get('grandparentTitle', '')} - {t.get('title', '')}")
+                    lines.append("/" + known[k]["path"])
+            (ipod / PLAYLIST_DIR / f"{safe(title)}.m3u8").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    if plan and not dry:
+        print("Tipp: Auf dem iPod Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.")
+    return errors
+
+
+# ── Hörbücher (Audiobookshelf) ──────────────────────────────────────────
+
+def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) -> list[str]:
+    """Alle Bücher der ABS-Sammlung (Standard "iPod") nach /Audiobooks/<Autor>/<Titel>/ kopieren.
+    Bücher, die aus der Sammlung entfernt wurden, werden vom iPod gelöscht. Dateien bleiben unverändert."""
+    print("\n── Hörbücher (Audiobookshelf) ──")
+    s = requests.Session()
+    s.headers.update({"Authorization": f"Bearer {abs_cfg['token']}"})
+    url = abs_cfg["server_url"].rstrip("/")
+    name = abs_cfg.get("collection", "iPod")
+    known = state["books"]
+
+    r = s.get(url + "/api/collections", timeout=60)
+    r.raise_for_status()
+    coll = next((c for c in r.json()["collections"] if c["name"] == name), None)
+    if coll is None:
+        print(f"Sammlung {name!r} nicht gefunden – Hörbücher übersprungen.")
+        return []
+
+    # Plan: welche Dateien gehören wohin
+    books = {}
+    for b in coll["books"]:
+        r = s.get(f"{url}/api/items/{b['id']}", params={"expanded": 1}, timeout=60)
+        r.raise_for_status()
+        item = r.json()
+        meta = item["media"]["metadata"]
+        folder = "/".join([BOOK_DIR, safe(meta.get("authorName") or "Unbekannt"),
+                           safe(meta.get("title") or "Unbekannt")[:120]])
+        files = [(f["ino"], f"{folder}/{safe(f['metadata']['filename'])}", f["metadata"]["size"])
+                 for f in sorted(item["media"].get("audioFiles", []), key=lambda f: f["index"])
+                 if not f.get("exclude")]
+        books[item["id"]] = (meta.get("title", "?"), folder, files)
+
+    todo = [(bid, ino, rel, size) for bid, (_, _, files) in books.items() for ino, rel, size in files
+            if not ((ipod / rel).is_file() and (ipod / rel).stat().st_size == size)]
+    total = sum(t[3] for t in todo)
+    free = shutil.disk_usage(ipod).free
+    stale = [bid for bid in known if bid not in books]
+    print(f"Sammlung {name!r}: {len(books)} Bücher. Zu kopieren: {len(todo)} Dateien ({human(total)}), "
+          f"zu löschen: {len(stale)} Bücher   frei auf iPod: {human(free)}")
+    if total > free:
+        print("Nicht genug Platz auf dem iPod – Hörbücher übersprungen.", file=sys.stderr)
+        return ["Hörbücher: nicht genug Platz auf dem iPod"]
+
+    def download(path: str, dst: Path, **params):
+        with s.get(url + path, params=params, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(dst, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+
+    errors = []
+    for i, (bid, ino, rel, size) in enumerate(todo, 1):
+        print(f"[{i}/{len(todo)}] kopiere {rel[len(BOOK_DIR) + 1:]} ({human(size)})", flush=True)
+        if dry:
+            continue
+        try:
+            atomic_copy(lambda tmp: download(f"/api/items/{bid}/file/{ino}/download", tmp), ipod / rel)
+        except (OSError, requests.RequestException) as e:
+            errors.append(f"{rel}: {e}")
+            print(f"   FEHLER: {e}", file=sys.stderr)
+
+    def remove(rel: str):
+        p = ipod / rel
+        print(f"lösche {rel}")
+        if not dry and p.exists():
+            p.unlink()
+
+    def prune_dirs(folder: str):
+        """Buchordner und leeren Autorenordner entfernen, wenn nur noch cover.jpg übrig ist."""
+        for d in (ipod / folder, (ipod / folder).parent):
+            try:
+                if d.is_dir() and all(x.name == "cover.jpg" for x in d.iterdir()):
+                    shutil.rmtree(d)
+            except OSError:
+                pass
+
+    if not dry:
+        for bid, (title, folder, files) in books.items():
+            # Cover für Rockbox; Dateien, die nicht mehr zum Buch gehören, entfernen
+            cover = ipod / folder / "cover.jpg"
+            if files and not cover.exists():
+                try:
+                    atomic_copy(lambda tmp: download(f"/api/items/{bid}/cover", tmp,
+                                                     format="jpeg", width=500), cover)
+                except (OSError, requests.RequestException):
+                    pass
+            prev = known.get(bid, {})
+            rels = [rel for _, rel, _ in files]
+            for rel in prev.get("files", []):
+                if rel not in rels:
+                    remove(rel)
+            if prev.get("dir") and prev["dir"] != folder:
+                prune_dirs(prev["dir"])
+            known[bid] = {"title": title, "dir": folder, "files": rels}
+    for bid in stale:
+        entry = known.pop(bid)
+        for rel in entry["files"]:
+            remove(rel)
+        if not dry:
+            prune_dirs(entry["dir"])
+    save_state()
+    return errors
+
+
+if __name__ == "__main__":
+    main()
