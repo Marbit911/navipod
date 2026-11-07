@@ -1,36 +1,80 @@
 # plex2ipod
 
-Synchronisiert die Plex-Musikbibliothek (plex.example.com) auf den Rockbox-iPod.
+Synchronisiert die Plex-Musikbibliothek (plex.example.com) auf den Rockbox-iPod,
+dazu optional Hörbücher aus Audiobookshelf und Podcasts aus Pocket Casts.
 Metadaten werden nur in Plex gepflegt und beim Sync in die Dateien auf dem iPod geschrieben.
 
 - `plex2ipod.py`: das Skript
-- `config.json`: Plex-Adresse, Token, Pfad zum lokalen Musik-Spiegel (vertraulich, nicht weitergeben)
+- `config.json`: Plex-Adresse, Token, Pfad zum lokalen Musik-Spiegel, ggf. ABS- und Pocket-Casts-Zugang (vertraulich, nicht weitergeben)
+- `/.plex2ipod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts) und der Pocket-Casts-Token
 
 ## Benutzung (Terminal in diesem Ordner)
 
 ```
 ./plex2ipod.py -n              # Probelauf, zeigt nur an
-./plex2ipod.py                 # alles syncen
+./plex2ipod.py                 # alles syncen (Musik, Hörbücher, Podcasts)
 ./plex2ipod.py -p "Fav"        # nur bestimmte Plex-Playlists (mehrfach möglich)
 ./plex2ipod.py --delete        # Titel löschen, die nicht mehr in Plex sind
 ./plex2ipod.py --prune         # Musik unter /Music löschen, die nicht vom Skript stammt
 ./plex2ipod.py --retag         # Tags aller Titel neu schreiben
-./plex2ipod.py --only books    # nur Hörbücher (bzw. --only music)
+./plex2ipod.py --only books    # nur Hörbücher (bzw. --only music, --only podcasts)
 ```
+
+Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
 
 ## Hörbücher aus Audiobookshelf
 
 Alle Bücher der ABS-Sammlung „iPod“ landen unter `/Audiobooks/<Autor>/<Titel>/`.
-Ein Buch aus der Sammlung nehmen → beim nächsten Sync wird es vom iPod gelöscht.
 In `config.json`:
 
 ```
 "audiobookshelf": {"server_url": "https://abs.example.com", "token": "<API-Key>", "collection": "iPod"}
 ```
 
-API-Key: Audiobookshelf → Einstellungen → API-Keys.
+`collection` ist optional (Standard „iPod“). API-Key: Audiobookshelf → Einstellungen → API-Keys.
+
+So funktioniert der Sync:
+
+- Die Audiodateien werden unverändert kopiert (Originalnamen, keine neuen Tags), in der Reihenfolge aus ABS. In ABS ausgeschlossene Dateien werden übersprungen.
+- Eine Datei wird nur kopiert, wenn sie fehlt oder ihre Größe nicht stimmt. Ein abgebrochener Sync macht also beim nächsten Mal einfach weiter.
+- Das Buchcover liegt als `cover.jpg` im Buchordner, damit Rockbox es anzeigt.
+- Ein Buch aus der Sammlung nehmen → beim nächsten Sync wird es vom iPod gelöscht, leere Autorenordner auch. Gelöscht wird nur, was laut `/.plex2ipod.json` vom Skript stammt.
+- Ändern sich Autor oder Titel in ABS, wandert das Buch in den neuen Ordner, und der alte wird aufgeräumt.
+- Fehlt die Sammlung, werden die Hörbücher übersprungen. Reicht der Platz nicht, auch, und das zählt dann als Fehler.
+
 Rockbox: Einstellungen → Wiedergabe → Automatisch fortsetzen → Benutzerdefiniert: `/Audiobooks/`.
 
-Danach auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
+## Podcasts aus Pocket Casts
+
+Alle Episoden aus „Up Next“ (oder alternativ den markierten Episoden) landen als
+Originaldatei unter `/Podcasts/<Podcast>/<JJJJ-MM-TT> – <Episodentitel>.<ext>`.
+In `config.json`:
+
+```
+"pocketcasts": {"email": "<E-Mail>", "password": "<Passwort>", "source": "up_next", "mark_played": true}
+```
+
+`source` ist optional: `up_next` (Standard) oder `starred`. `mark_played` ist optional, siehe unten.
+
+So funktioniert der Sync:
+
+- Die Datei kommt direkt vom Podcast-Anbieter. Getaggt wird so: Titel = Episodentitel, Künstler/Album = Podcastname, Datum, Genre „Podcast“, dazu das Podcast-Cover (auch als `cover.jpg` im Ordner).
+- Eine Episode, die nicht mehr in der Quelle ist (gehört oder entfernt), wird beim nächsten Sync vom iPod gelöscht. Auch hier nur, was vom Skript stammt.
+- Pocket Casts hat keine offizielle API. Das Skript nutzt die inoffizielle Web-Player-API, die sich jederzeit ändern kann.
+- Nach dem ersten Login wird der Token in `/.plex2ipod.json` auf dem iPod gespeichert und erst neu geholt, wenn er abläuft.
+
+### Gehörtes an Pocket Casts zurückmelden (`"mark_played": true`)
+
+Das Skript liest `/.rockbox/playback.log` auf dem iPod. Episoden, die dort zu mindestens 90 % gespielt
+wurden, werden in Pocket Casts als gespielt markiert und (bei `up_next`) aus Up Next entfernt.
+Im selben Lauf verschwinden sie dann auch vom iPod. Wie weit das Log schon gelesen wurde, steht im
+State, so wird nichts doppelt verarbeitet. Bei `starred` bleibt der Stern gesetzt, die Episode bleibt also
+auf dem iPod, bis du den Stern entfernst.
+
+Dafür muss das Log in Rockbox eingeschaltet sein: Einstellungen → Wiedergabe → Protokollierung (Logging) → An.
+
+## Danach
+
+Auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
 
 Voraussetzung: Python 3 mit `requests` und `mutagen`.

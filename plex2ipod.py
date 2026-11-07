@@ -18,6 +18,11 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
       "server_url": "https://abs.example.com",
       "token": "...",                            # ABS API-Key
       "collection": "iPod"                       # optional, Standard "iPod"
+    },
+    "pocketcasts": {                             # optional, Podcasts
+      "email": "...", "password": "...",
+      "source": "up_next",                       # optional, oder "starred"
+      "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
     }
   }
 
@@ -38,7 +43,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import requests
 import mutagen
@@ -51,6 +56,7 @@ STATE_NAME = ".plex2ipod.json"
 MUSIC_DIR = "Music"
 PLAYLIST_DIR = "Playlists"
 BOOK_DIR = "Audiobooks"
+PODCAST_DIR = "Podcasts"
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".alac", ".wma"}
 PREFETCH = 3  # so viele Titel werden lokal vorbereitet, während der iPod schreibt
 
@@ -250,8 +256,8 @@ def main():
                     help="ALLE Audiodateien unter /Music löschen, die nicht vom Skript stammen "
                          "(z. B. alte, doppelte Kopien)")
     ap.add_argument("--retag", action="store_true", help="Tags aller Titel neu schreiben")
-    ap.add_argument("--only", choices=["music", "books"],
-                    help="nur Musik (Plex) oder nur Hörbücher (Audiobookshelf) syncen")
+    ap.add_argument("--only", choices=["music", "books", "podcasts"],
+                    help="nur Musik (Plex), Hörbücher (Audiobookshelf) oder Podcasts (Pocket Casts) syncen")
     args = ap.parse_args()
 
     if not CONFIG_PATH.exists():
@@ -265,6 +271,7 @@ def main():
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     state.setdefault("tracks", {})
     state.setdefault("books", {})
+    state.setdefault("podcasts", {})
 
     def save_state():
         if not dry:
@@ -273,13 +280,18 @@ def main():
             os.replace(tmp, state_path)
 
     errors = []
-    if args.only != "books":
+    if args.only in (None, "music"):
         errors += sync_music(args, cfg, ipod, state, save_state)
-    if args.only != "music":
+    if args.only in (None, "books"):
         if "audiobookshelf" in cfg:
             errors += sync_books(cfg["audiobookshelf"], ipod, state, save_state, dry)
         elif args.only == "books":
             sys.exit("Kein \"audiobookshelf\"-Abschnitt in config.json.")
+    if args.only in (None, "podcasts"):
+        if "pocketcasts" in cfg:
+            errors += sync_podcasts(cfg["pocketcasts"], ipod, state, save_state, dry)
+        elif args.only == "podcasts":
+            sys.exit("Kein \"pocketcasts\"-Abschnitt in config.json.")
 
     print(f"\nFertig. {len(errors)} Fehler." if errors else "\nFertig.")
     for e in errors:
@@ -570,6 +582,221 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         if not dry:
             prune_dirs(entry["dir"])
     save_state()
+    return errors
+
+
+# ── Podcasts (Pocket Casts) ─────────────────────────────────────────────
+
+class PocketCasts:
+    """Inoffizielle Web-Player-API. Das Token wird im State gecacht und nur bei 401 erneuert."""
+    API = "https://api.pocketcasts.com"
+
+    def __init__(self, pc_cfg: dict, cache: dict):
+        self.cfg, self.cache = pc_cfg, cache
+        self.s = requests.Session()
+
+    def login(self):
+        r = self.s.post(self.API + "/user/login", timeout=60,
+                        json={"email": self.cfg["email"], "password": self.cfg["password"], "scope": "webplayer"})
+        if r.status_code in (400, 401):
+            raise PermissionError(f"Pocket-Casts-Login abgelehnt (HTTP {r.status_code})")
+        r.raise_for_status()
+        self.cache["token"] = r.json()["token"]
+
+    def post(self, path: str, body: dict) -> dict:
+        for attempt in range(2):
+            if not self.cache.get("token"):
+                self.login()
+            r = self.s.post(self.API + path, json=body, timeout=60,
+                            headers={"Authorization": f"Bearer {self.cache['token']}"})
+            if r.status_code == 401 and attempt == 0:
+                self.cache.pop("token")  # abgelaufen: einmal neu anmelden
+                continue
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    def episodes(self, source: str) -> list[dict]:
+        """Episoden der Quelle als {uuid, title, url, podcast, published}."""
+        if source == "starred":
+            eps = self.post("/user/starred", {}).get("episodes", [])
+        else:
+            data = self.post("/up_next/list", {"version": 2, "model": "webplayer"})
+            eps = data.get("episodes", [])
+            if isinstance(eps, dict):  # altes Format: order + episodes nach uuid
+                eps = [{"uuid": u, **eps.get(u, {})} for u in data.get("order", [])]
+        return [{"uuid": e["uuid"], "title": e.get("title", ""), "url": e.get("url", ""),
+                 "podcast": e.get("podcast") or e.get("podcastUuid", ""), "published": e.get("published", "")}
+                for e in eps]
+
+    def podcast(self, uuid: str) -> dict:
+        """Öffentliche Podcastinfos (Titel, Episoden mit Dateigröße), ohne Login."""
+        r = self.s.get(f"https://podcast-api.pocketcasts.com/podcast/full/{uuid}", timeout=60)
+        r.raise_for_status()
+        return r.json().get("podcast", {})
+
+    def artwork(self, uuid: str) -> bytes | None:
+        try:
+            r = self.s.get(f"https://static.pocketcasts.com/discover/images/400/{uuid}.jpg", timeout=60)
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException:
+            return None
+
+
+def played_from_log(ipod: Path, offsets: dict, by_path: dict) -> tuple[set[str], dict]:
+    """Episoden-UUIDs, die laut Rockbox-playback.log (fast) vollständig gespielt wurden.
+    Zeilen: timestamp:elapsed(ms):length(ms):/pfad. Rockbox benennt volle Logs in
+    playback_NNNN.log um, daher merken wir uns den Stand pro Datei anhand ihrer ersten Zeile."""
+    played, new_offsets = set(), dict(offsets)
+    for log in sorted((ipod / ".rockbox").glob("playback*.log")):
+        data = log.read_bytes()
+        key = data.split(b"\n", 1)[0].decode("utf-8", "replace")
+        start = offsets.get(key, 0)
+        if start > len(data):
+            start = 0
+        # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
+        end = data.rfind(b"\n", start) + 1 if b"\n" in data[start:] else start
+        for line in data[start:end].decode("utf-8", "replace").splitlines():
+            parts = line.split(":", 3)
+            if line.startswith("#") or len(parts) != 4:
+                continue
+            try:
+                elapsed, length = int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            uuid = by_path.get(parts[3].lstrip("/"))
+            if uuid and length and elapsed >= 0.9 * length:
+                played.add(uuid)
+        new_offsets[key] = end
+    return played, new_offsets
+
+
+def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) -> list[str]:
+    """Episoden aus Up Next (oder "starred") nach /Podcasts/<Podcast>/<Datum> – <Titel>.<ext> laden.
+    Episoden, die nicht mehr in der Quelle sind, werden vom iPod gelöscht. Mit "mark_played"
+    werden auf dem iPod fertig gehörte Episoden vorher in Pocket Casts als gespielt markiert."""
+    print("\n── Podcasts (Pocket Casts) ──")
+    source = pc_cfg.get("source", "up_next")
+    if source not in ("up_next", "starred"):
+        return [f"Podcasts: unbekannte Quelle {source!r} (up_next oder starred)"]
+    known = state["podcasts"]
+    cache = state.setdefault("pocketcasts", {})
+    pc = PocketCasts(pc_cfg, cache)
+    errors = []
+
+    try:
+        # Rückweg zuerst, damit gespielte Episoden noch im selben Lauf vom iPod verschwinden
+        if pc_cfg.get("mark_played"):
+            by_path = {v["path"]: uuid for uuid, v in known.items()}
+            played, offsets = played_from_log(ipod, cache.get("log", {}), by_path)
+            for uuid in sorted(played):
+                print(f"gespielt: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
+                if not dry:
+                    pc.post("/sync/update_episode", {"uuid": uuid, "podcast": known[uuid]["podcast"], "status": 3})
+            if played and source == "up_next" and not dry:
+                pc.post("/up_next/remove", {"version": 2, "uuids": sorted(played)})
+            if not dry:
+                cache["log"] = offsets
+                save_state()
+        episodes = [e for e in pc.episodes(source) if e["url"]]
+    except PermissionError as e:
+        print(f"{e} – Podcasts übersprungen.", file=sys.stderr)
+        return [f"Podcasts: {e}"]
+    except (OSError, requests.RequestException, ValueError) as e:
+        print(f"Pocket Casts nicht erreichbar ({e}) – Podcasts übersprungen.", file=sys.stderr)
+        return [f"Podcasts: {e}"]
+
+    # Podcastnamen und Dateigrößen aus den öffentlichen Podcastinfos
+    podcasts = {}
+    for pid in {e["podcast"] for e in episodes}:
+        try:
+            podcasts[pid] = pc.podcast(pid)
+        except (requests.RequestException, ValueError):
+            podcasts[pid] = {}
+
+    # Plan
+    wanted = {}
+    for e in episodes:
+        info = podcasts[e["podcast"]]
+        name = info.get("title") or known.get(e["uuid"], {}).get("album") or "Unbekannt"
+        size = next((x.get("file_size") or 0 for x in info.get("episodes", []) if x["uuid"] == e["uuid"]), 0)
+        ext = Path(urlparse(e["url"]).path).suffix.lower()
+        ext = ext if ext in AUDIO_EXT else ".mp3"
+        date = e["published"][:10]
+        stem = f"{date} – {e['title']}" if date else e["title"]
+        rel = "/".join([PODCAST_DIR, safe(name)[:120], safe(stem)[:120] + ext])
+        tags = {"title": e["title"], "artist": name, "albumartist": name, "album": name,
+                "date": date, "genre": "Podcast"}
+        wanted[e["uuid"]] = (e, rel, {k: v for k, v in tags.items() if v}, size)
+
+    todo = [(uuid, *w) for uuid, w in wanted.items()
+            if not (ipod / w[1]).is_file() or known.get(uuid, {}).get("path") != w[1]]
+    stale = [uuid for uuid in known if uuid not in wanted]
+    total = sum(t[4] for t in todo)
+    free = shutil.disk_usage(ipod).free
+    print(f"Quelle {source!r}: {len(wanted)} Episoden. Zu kopieren: {len(todo)} ({human(total)}), "
+          f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
+    if total > free:
+        print("Nicht genug Platz auf dem iPod – Podcasts übersprungen.", file=sys.stderr)
+        return errors + ["Podcasts: nicht genug Platz auf dem iPod"]
+
+    def download(url: str, dst: Path):
+        with pc.s.get(url, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(dst, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+
+    def remove(rel: str):
+        p = ipod / rel
+        print(f"lösche {rel}")
+        if not dry and p.exists():
+            p.unlink()
+            try:
+                if all(x.name == "cover.jpg" for x in p.parent.iterdir()):
+                    shutil.rmtree(p.parent)
+            except OSError:
+                pass
+
+    covers: dict[str, bytes | None] = {}
+    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage:
+        for i, (uuid, e, rel, tags, size) in enumerate(todo, 1):
+            print(f"[{i}/{len(todo)}] lade {rel[len(PODCAST_DIR) + 1:]}" + (f" ({human(size)})" if size else ""),
+                  flush=True)
+            if dry:
+                continue
+            dst = ipod / rel
+            tmp = Path(stage) / ("episode" + dst.suffix)
+            try:
+                download(e["url"], tmp)
+                if e["podcast"] not in covers:
+                    covers[e["podcast"]] = pc.artwork(e["podcast"])
+                cover = covers[e["podcast"]]
+                try:
+                    write_tags(tmp, tags, cover, dst.suffix)
+                except (mutagen.MutagenError, ValueError) as err:
+                    print(f"   Tags nicht geschrieben: {err}", file=sys.stderr)
+                atomic_copy(lambda part: shutil.copyfile(tmp, part), dst)
+                if cover and not (dst.parent / "cover.jpg").exists():
+                    (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
+                old = known.get(uuid, {}).get("path")
+                known[uuid] = {"path": rel, "podcast": e["podcast"], "album": tags.get("album", "")}
+                if old and old != rel:
+                    remove(old)
+                save_state()
+            except (OSError, requests.RequestException) as err:
+                errors.append(f"{rel}: {err}")
+                print(f"   FEHLER: {err}", file=sys.stderr)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    for uuid in stale:
+        remove(known[uuid]["path"])
+        if not dry:
+            del known[uuid]
+    save_state()
+    if todo and not dry:
+        print("Tipp: Auf dem iPod Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.")
     return errors
 
 
