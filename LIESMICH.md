@@ -6,7 +6,7 @@ Metadaten werden nur in Plex gepflegt und beim Sync in die Dateien auf dem iPod 
 
 - `plex2ipod.py`: das Skript
 - `config.json`: Plex-Adresse, Token, Pfad zum lokalen Musik-Spiegel, ggf. ABS- und Pocket-Casts-Zugang (vertraulich, nicht weitergeben)
-- `/.plex2ipod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts) und der Pocket-Casts-Token
+- `/.plex2ipod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts), der Pocket-Casts-Token und der Lesestand der Rockbox-Logs
 
 ## Benutzung (Terminal in diesem Ordner)
 
@@ -21,6 +21,20 @@ Metadaten werden nur in Plex gepflegt und beim Sync in die Dateien auf dem iPod 
 ```
 
 Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
+
+## Gehörtes an Plex zurückmelden (Scrobbeln)
+
+Rockbox schreibt gehörte Titel nach `/.scrobbler.log` (Einstellungen → Wiedergabe → Last.fm-Protokoll → An, danach neu starten).
+Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel an Plex: Der Wiedergabezähler
+steigt, „zuletzt gespielt“ wird gesetzt.
+
+- Gemeldet wird nur, was Rockbox als gehört wertet (mehr als die Hälfte gespielt). Übersprungene Titel zählen nicht.
+- Zugeordnet wird über Künstler, Album und Titel, also die Tags, die das Skript aus Plex geschrieben hat.
+- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Musik, die Plex nicht kennt, wird einmal aufgelistet.
+- Wie weit das Log gelesen wurde, steht im State, so wird nichts doppelt gemeldet. Das Log selbst bleibt unverändert.
+- Plex bekommt als Zeitpunkt den Sync, nicht den Moment, in dem du den Titel gehört hast.
+- Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde.
+- Abschalten: `"scrobble": false` in `config.json`.
 
 ## Hörbücher aus Audiobookshelf
 

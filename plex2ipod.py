@@ -24,7 +24,8 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
       "email": "...", "password": "...",
       "source": "up_next",                       # optional, oder "starred"
       "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
-    }
+    },
+    "scrobble": true                             # optional, Rockbox-.scrobbler.log -> Plex (Standard an)
   }
 
 Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
@@ -42,6 +43,7 @@ import string
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,6 +57,7 @@ from mutagen.mp4 import MP4, MP4Cover
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 STATE_NAME = ".plex2ipod.json"
+SCROBBLE_LOG = ".scrobbler.log"
 MUSIC_DIR = "Music"
 PLAYLIST_DIR = "Playlists"
 BOOK_DIR = "Audiobooks"
@@ -116,6 +119,12 @@ class Plex:
 
     def download(self, path: str, dst: Path):
         fetch(self.s, self.url + path, dst)
+
+    def scrobble(self, key: str):
+        """Titel als gespielt melden: Wiedergabezähler +1, „zuletzt gespielt“ = jetzt."""
+        r = self.s.get(self.url + "/:/scrobble", timeout=60,
+                       params={"key": key, "identifier": "com.plexapp.plugins.library"})
+        r.raise_for_status()
 
     def image(self, path: str) -> bytes | None:
         try:
@@ -270,6 +279,78 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+# ── Scrobbeln (Rockbox-.scrobbler.log -> Plex) ──────────────────────────
+
+def norm(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).casefold().strip()
+
+
+def read_scrobbles(log: Path, start: int) -> list[tuple[int, list[str]]]:
+    """Neue Zeilen des Audioscrobbler-Logs ab Byte `start` als (Ende der Zeile, Felder).
+    Felder: Künstler, Album, Titel, Nummer, Länge, Wertung (L = gehört, S = übersprungen), Zeit, MBID."""
+    data = log.read_bytes()
+    if start > len(data):  # Log wurde gelöscht und neu angefangen
+        start = 0
+    out, pos = [], start
+    # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
+    while (end := data.find(b"\n", pos) + 1) > 0:
+        line = data[pos:end].decode("utf-8", "replace").rstrip("\r\n")
+        out.append((end, [] if line.startswith("#") else line.split("\t")))
+        pos = end
+    return out
+
+
+def scrobble_plays(plex: Plex, ipod: Path, state: dict, all_tracks: dict, save_state, dry: bool) -> list[str]:
+    """Auf dem iPod gehörte Titel (Wertung L im .scrobbler.log) in Plex als gespielt melden.
+    Wie weit das Log schon gelesen wurde, steht im State, so wird nichts doppelt gemeldet."""
+    log = ipod / SCROBBLE_LOG
+    if not log.is_file():
+        return []
+    cache = state.setdefault("scrobble", {})
+    rows = read_scrobbles(log, cache.get("offset", 0))
+    if not rows:
+        return []
+
+    # Die Tags auf dem iPod stammen aus Plex (build_tags), also darüber zuordnen.
+    # Titel, die auf dem iPod liegen, zuerst eintragen: sie gewinnen bei Dubletten.
+    exact, loose = {}, {}
+    for key in sorted(all_tracks, key=lambda k: k not in state["tracks"]):
+        t = all_tracks[key]
+        title, album = norm(t.get("title", "")), norm(t.get("parentTitle", ""))
+        for artist in {norm(t.get("originalTitle") or t.get("grandparentTitle", "")),
+                       norm(t.get("grandparentTitle", ""))}:
+            exact.setdefault((artist, album, title), key)
+            loose.setdefault((artist, title), key)
+
+    # Podcasts und Hörbücher stehen auch im Log, gehören aber nicht nach Plex
+    other = ({norm(v.get("album", "")) for v in state["podcasts"].values()}
+             | {norm(v.get("title", "")) for v in state["books"].values()})
+    sent, unknown = 0, []
+    try:
+        for end, f in rows:
+            if len(f) >= 6 and f[5] == "L":
+                artist, album, title = (norm(x) for x in f[:3])
+                key = exact.get((artist, album, title)) or loose.get((artist, title))
+                if key:
+                    print(f"gehört: {f[0]} – {f[2]}")
+                    if not dry:
+                        plex.scrobble(key)
+                    sent += 1
+                elif album not in other and f[0] != "<Untagged>":
+                    unknown.append(f"{f[0]} – {f[2]}")
+            cache["offset"] = end
+    except requests.RequestException as e:
+        save_state()  # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
+        print(f"Scrobbeln abgebrochen: {e}", file=sys.stderr)
+        return [f"Scrobbeln: {e}"]
+    print(f"Scrobbler-Log: {sent} gehörte Titel an Plex gemeldet"
+          + (f", {len(unknown)} nicht in Plex gefunden:" if unknown else "."))
+    for u in dict.fromkeys(unknown):
+        print(f"   ? {u}")
+    save_state()
+    return []
+
+
 # ── Sync ────────────────────────────────────────────────────────────────
 
 def main():
@@ -347,6 +428,9 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
             # Filter selbst gegen die aktuelle Bibliothek auswerten.
             pl_items[p["title"]] = smart_items(plex, p, section)
 
+    # Rückweg zuerst: was auf dem iPod gehört wurde, in Plex als gespielt melden
+    errors = scrobble_plays(plex, ipod, state, all_tracks, save_state, dry) if cfg.get("scrobble", True) else []
+
     if args.playlist:
         missing = [n for n in args.playlist if n not in pl_items]
         if missing:
@@ -414,7 +498,6 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
             tmp.unlink(missing_ok=True)
             raise
 
-    errors = []
     done_bytes, t0 = 0, time.time()
     # Pool zuletzt schließen, damit laufende Vorbereitungen fertig sind, bevor stage gelöscht wird
     with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
