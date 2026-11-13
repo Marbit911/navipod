@@ -22,19 +22,36 @@ Metadaten werden nur in Plex gepflegt und beim Sync in die Dateien auf dem iPod 
 
 Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
 
-## Gehörtes an Plex zurückmelden (Scrobbeln)
+## Gehörtes zurückmelden (Scrobbeln an Plex und Last.fm)
 
 Rockbox schreibt gehörte Titel nach `/.scrobbler.log` (Einstellungen → Wiedergabe → Last.fm-Protokoll → An, danach neu starten).
-Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel an Plex: Der Wiedergabezähler
-steigt, „zuletzt gespielt“ wird gesetzt.
+Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel weiter.
 
 - Gemeldet wird nur, was Rockbox als gehört wertet (mehr als die Hälfte gespielt). Übersprungene Titel zählen nicht.
 - Zugeordnet wird über Künstler, Album und Titel, also die Tags, die das Skript aus Plex geschrieben hat.
-- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Musik, die Plex nicht kennt, wird einmal aufgelistet.
-- Wie weit das Log gelesen wurde, steht im State, so wird nichts doppelt gemeldet. Das Log selbst bleibt unverändert.
-- Plex bekommt als Zeitpunkt den Sync, nicht den Moment, in dem du den Titel gehört hast.
+- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Musik, die Plex nicht kennt, wird einmal aufgelistet und nicht gemeldet.
+- Wie weit das Log gelesen wurde, steht im State, getrennt für Plex und Last.fm. So wird nichts doppelt gemeldet. Das Log selbst bleibt unverändert.
 - Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde.
-- Abschalten: `"scrobble": false` in `config.json`.
+- Ganz abschalten: `"scrobble": false` in `config.json`.
+
+**Plex:** Der Wiedergabezähler steigt, „zuletzt gespielt“ wird auf den Sync-Zeitpunkt gesetzt. Im Wiedergabeverlauf
+und im Dashboard taucht das nicht auf, und Plex reicht es auch nicht an Last.fm weiter.
+
+**Last.fm:** Das Skript sendet die Titel selbst, mit der Hörzeit aus dem Log. In `config.json`:
+
+```
+"lastfm": {"api_key": "<API key>", "api_secret": "<Shared secret>"}
+```
+
+Beides steht unter https://www.last.fm/api/accounts. Danach einmalig mit angeschlossenem iPod:
+
+```
+./plex2ipod.py --lastfm-login    # Adresse im Browser öffnen, Zugriff erlauben, Enter
+```
+
+- Der Sitzungsschlüssel liegt danach in `/.plex2ipod.json` auf dem iPod und gilt damit auch unter Windows.
+- Die Hörzeit ist die Uhrzeit der iPod-Uhr. Liegt sie in der Zukunft oder mehr als knapp zwei Wochen zurück (z. B. Uhr nicht gestellt), nimmt Last.fm sie nicht an. Solche Titel werden direkt vor dem Sync-Zeitpunkt eingereiht.
+- Ohne Anmeldung wartet das Log einfach. Nach `--lastfm-login` wird beim nächsten Sync alles nachgereicht.
 
 ## Hörbücher aus Audiobookshelf
 

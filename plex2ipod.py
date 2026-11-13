@@ -25,7 +25,8 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
       "source": "up_next",                       # optional, oder "starred"
       "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
     },
-    "scrobble": true                             # optional, Rockbox-.scrobbler.log -> Plex (Standard an)
+    "scrobble": true,                            # optional, Rockbox-.scrobbler.log -> Plex (Standard an)
+    "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, .scrobbler.log -> Last.fm
   }
 
 Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
@@ -44,6 +45,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -279,7 +281,71 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-# ── Scrobbeln (Rockbox-.scrobbler.log -> Plex) ──────────────────────────
+# ── Scrobbeln (Rockbox-.scrobbler.log -> Plex und Last.fm) ──────────────
+
+class LastFM:
+    """Last.fm-API 2.0. Der Sitzungsschlüssel läuft nicht ab und liegt im State auf dem iPod."""
+    API = "https://ws.audioscrobbler.com/2.0/"
+    BATCH = 50  # so viele Scrobbles nimmt Last.fm pro Aufruf
+
+    def __init__(self, lf_cfg: dict, cache: dict):
+        self.cfg, self.cache = lf_cfg, cache
+        self.s = requests.Session()
+
+    def call(self, method: str, **params) -> dict:
+        params = {k: str(v) for k, v in params.items()}
+        params.update(method=method, api_key=self.cfg["api_key"])
+        sig = "".join(k + params[k] for k in sorted(params)) + self.cfg["api_secret"]
+        params.update(api_sig=hashlib.md5(sig.encode("utf-8")).hexdigest(), format="json")
+        for attempt in range(4):
+            r = self.s.post(self.API, data=params, timeout=60)
+            if r.status_code < 500:
+                break
+            time.sleep(5 * (attempt + 1))  # Last.fm antwortet öfter kurz mit 503: nochmal versuchen
+        try:
+            data = r.json()
+        except ValueError:
+            r.raise_for_status()
+            raise
+        if "error" in data:
+            if data["error"] in (4, 9, 14):  # Sitzung ungültig oder Freigabe fehlt
+                self.cache.pop("session", None)
+                e = PermissionError(f"Last.fm: {data.get('message')}")
+                e.code = data["error"]
+                raise e
+            raise requests.RequestException(f"Last.fm: {data.get('message')} (Fehler {data['error']})")
+        return data
+
+    def login(self):
+        """Einmalige Freigabe im Browser, danach Sitzungsschlüssel holen."""
+        token = self.call("auth.getToken")["token"]
+        url = f"https://www.last.fm/api/auth/?api_key={self.cfg['api_key']}&token={token}"
+        print(f"Diese Adresse im Browser öffnen und den Zugriff erlauben:\n  {url}")
+        webbrowser.open(url)
+        while True:
+            input("Erst im Browser auf „Zugriff erlauben“ klicken, dann hier Enter drücken … ")
+            try:
+                session = self.call("auth.getSession", token=token)["session"]
+                break
+            except PermissionError as e:
+                if e.code != 14:  # 14: Freigabe im Browser fehlt noch, der Token bleibt gültig
+                    raise
+                print("Last.fm hat die Freigabe noch nicht bekommen (Abbrechen mit Strg+C).")
+        self.cache.update(session=session["key"], user=session["name"])
+
+    def scrobble(self, plays: list[tuple[list[str], int]]) -> int:
+        """Gehörte Titel (Log-Felder, Startzeit) senden, liefert die Zahl der angenommenen."""
+        params = {"sk": self.cache["session"]}
+        for i, (f, ts) in enumerate(plays):
+            params.update({f"artist[{i}]": f[0], f"track[{i}]": f[2], f"timestamp[{i}]": ts})
+            if f[1]:
+                params[f"album[{i}]"] = f[1]
+            if f[3].isdigit() and int(f[3]) > 0:
+                params[f"trackNumber[{i}]"] = f[3]
+            if f[4].isdigit():
+                params[f"duration[{i}]"] = f[4]
+        return int(self.call("track.scrobble", **params)["scrobbles"]["@attr"]["accepted"])
+
 
 def norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s).casefold().strip()
@@ -289,8 +355,6 @@ def read_scrobbles(log: Path, start: int) -> list[tuple[int, list[str]]]:
     """Neue Zeilen des Audioscrobbler-Logs ab Byte `start` als (Ende der Zeile, Felder).
     Felder: Künstler, Album, Titel, Nummer, Länge, Wertung (L = gehört, S = übersprungen), Zeit, MBID."""
     data = log.read_bytes()
-    if start > len(data):  # Log wurde gelöscht und neu angefangen
-        start = 0
     out, pos = [], start
     # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
     while (end := data.find(b"\n", pos) + 1) > 0:
@@ -300,15 +364,43 @@ def read_scrobbles(log: Path, start: int) -> list[tuple[int, list[str]]]:
     return out
 
 
-def scrobble_plays(plex: Plex, ipod: Path, state: dict, all_tracks: dict, save_state, dry: bool) -> list[str]:
-    """Auf dem iPod gehörte Titel (Wertung L im .scrobbler.log) in Plex als gespielt melden.
-    Wie weit das Log schon gelesen wurde, steht im State, so wird nichts doppelt gemeldet."""
+def play_times(plays: list[list[str]], now: int) -> list[int]:
+    """Startzeiten für Last.fm. Rockbox schreibt die Ortszeit der iPod-Uhr, als wäre sie UTC.
+    Last.fm lehnt Zeiten ab, die in der Zukunft oder mehr als zwei Wochen zurück liegen
+    (z. B. Jahr 2000, wenn die Uhr nicht gestellt war): solche Titel reihen wir vor dem Sync auf."""
+    out, fake = [], now
+    for f in reversed(plays):
+        length = int(f[4]) if f[4].isdigit() else 180
+        try:
+            ts = int(time.mktime(time.gmtime(int(f[6]))[:8] + (-1,)))
+        except (ValueError, IndexError, OverflowError):
+            ts = 0
+        if not now - 13 * 86400 < ts <= now:
+            ts = fake = fake - length
+        out.append(ts)
+    return out[::-1]
+
+
+def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all_tracks: dict,
+                   save_state, dry: bool) -> list[str]:
+    """Auf dem iPod gehörte Titel (Wertung L im .scrobbler.log) in Plex als gespielt melden und,
+    wenn eingerichtet, an Last.fm senden. Wie weit das Log je Ziel schon gelesen wurde, steht
+    im State, so wird nichts doppelt gemeldet."""
     log = ipod / SCROBBLE_LOG
     if not log.is_file():
         return []
+    if lf_cfg and not (lf_cfg.get("api_key") and lf_cfg.get("api_secret")):
+        print('Last.fm übersprungen: in config.json fehlt "api_key" oder "api_secret".', file=sys.stderr)
+        lf_cfg = None
     cache = state.setdefault("scrobble", {})
-    rows = read_scrobbles(log, cache.get("offset", 0))
+    targets = ["offset"] + (["lastfm"] if lf_cfg else [])  # "offset" ist der Lesestand für Plex
+    size = log.stat().st_size
+    for t in targets:
+        if cache.get(t, 0) > size:  # Log wurde gelöscht und neu angefangen
+            cache[t] = 0
+    rows = read_scrobbles(log, min(cache.get(t, 0) for t in targets))
     if not rows:
+        print("Scrobbler-Log: nichts Neues.")
         return []
 
     # Die Tags auf dem iPod stammen aus Plex (build_tags), also darüber zuordnen.
@@ -322,33 +414,72 @@ def scrobble_plays(plex: Plex, ipod: Path, state: dict, all_tracks: dict, save_s
             exact.setdefault((artist, album, title), key)
             loose.setdefault((artist, title), key)
 
-    # Podcasts und Hörbücher stehen auch im Log, gehören aber nicht nach Plex
+    # Podcasts und Hörbücher stehen auch im Log, sind aber keine Musik aus Plex
     other = ({norm(v.get("album", "")) for v in state["podcasts"].values()}
              | {norm(v.get("title", "")) for v in state["books"].values()})
-    sent, unknown = 0, []
+    plays, unknown = [], []  # plays: (Ende der Zeile, Felder, Plex-Key)
+    for end, f in rows:
+        if len(f) >= 7 and f[5] == "L":
+            artist, album, title = (norm(x) for x in f[:3])
+            key = exact.get((artist, album, title)) or loose.get((artist, title))
+            if key:
+                plays.append((end, f, key))
+            elif album not in other and f[0] != "<Untagged>":
+                unknown.append(f"{f[0]} – {f[2]}")
+    for _, f, _ in plays:
+        print(f"gehört: {f[0]} – {f[2]}")
+    last = rows[-1][0]
+    errors = []
+
+    # Plex: Wiedergabezähler
+    todo = [p for p in plays if p[0] > cache.get("offset", 0)]
     try:
-        for end, f in rows:
-            if len(f) >= 6 and f[5] == "L":
-                artist, album, title = (norm(x) for x in f[:3])
-                key = exact.get((artist, album, title)) or loose.get((artist, title))
-                if key:
-                    print(f"gehört: {f[0]} – {f[2]}")
-                    if not dry:
-                        plex.scrobble(key)
-                    sent += 1
-                elif album not in other and f[0] != "<Untagged>":
-                    unknown.append(f"{f[0]} – {f[2]}")
+        for end, _, key in todo:
+            if not dry:
+                plex.scrobble(key)
             cache["offset"] = end
+        cache["offset"] = last
+        print(f"Scrobbler-Log: {len(todo)} gehörte Titel an Plex gemeldet.")
     except requests.RequestException as e:
-        save_state()  # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
-        print(f"Scrobbeln abgebrochen: {e}", file=sys.stderr)
-        return [f"Scrobbeln: {e}"]
-    print(f"Scrobbler-Log: {sent} gehörte Titel an Plex gemeldet"
-          + (f", {len(unknown)} nicht in Plex gefunden:" if unknown else "."))
+        # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
+        print(f"Scrobbeln an Plex abgebrochen: {e}", file=sys.stderr)
+        errors.append(f"Scrobbeln (Plex): {e}")
+    save_state()
+
+    # Last.fm: mit Hörzeit
+    if lf_cfg:
+        lf_cache = state.setdefault("lastfm", {})
+        lf = LastFM(lf_cfg, lf_cache)
+        todo = [p for p in plays if p[0] > cache.get("lastfm", 0)]
+        times = play_times([f for _, f, _ in todo], int(time.time()))
+        if not lf_cache.get("session"):
+            print("Last.fm ist noch nicht freigegeben – einmal ./plex2ipod.py --lastfm-login ausführen. "
+                  f"{len(todo)} Titel warten.", file=sys.stderr)
+            errors.append("Last.fm: nicht angemeldet (--lastfm-login)")
+        else:
+            try:
+                accepted = 0
+                for i in range(0, len(todo), lf.BATCH):
+                    batch = todo[i:i + lf.BATCH]
+                    if not dry:
+                        accepted += lf.scrobble([(f, ts) for (_, f, _), ts in zip(batch, times[i:])])
+                        cache["lastfm"] = batch[-1][0]
+                cache["lastfm"] = last
+                print(f"Scrobbler-Log: {len(todo)} gehörte Titel an Last.fm gesendet"
+                      + (f", {accepted} angenommen." if not dry else "."))
+            except PermissionError as e:
+                print(f"{e} – bitte ./plex2ipod.py --lastfm-login ausführen.", file=sys.stderr)
+                errors.append(str(e))
+            except (requests.RequestException, ValueError, KeyError) as e:
+                print(f"Scrobbeln an Last.fm abgebrochen: {e}", file=sys.stderr)
+                errors.append(f"Scrobbeln (Last.fm): {e}")
+        save_state()
+
+    if unknown:
+        print(f"   {len(unknown)} gehörte Titel nicht in Plex gefunden:")
     for u in dict.fromkeys(unknown):
         print(f"   ? {u}")
-    save_state()
-    return []
+    return errors
 
 
 # ── Sync ────────────────────────────────────────────────────────────────
@@ -366,6 +497,8 @@ def main():
     ap.add_argument("--retag", action="store_true", help="Tags aller Titel neu schreiben")
     ap.add_argument("--only", choices=["music", "books", "podcasts"],
                     help="nur Musik (Plex), Hörbücher (Audiobookshelf) oder Podcasts (Pocket Casts) syncen")
+    ap.add_argument("--lastfm-login", action="store_true",
+                    help="einmalig: Zugriff auf dein Last.fm-Konto im Browser freigeben")
     args = ap.parse_args()
 
     if not CONFIG_PATH.exists():
@@ -386,6 +519,19 @@ def main():
             tmp = state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(tmp, state_path)
+
+    if args.lastfm_login:
+        if not (cfg.get("lastfm", {}).get("api_key") and cfg["lastfm"].get("api_secret")):
+            sys.exit('In config.json fehlt "lastfm": {"api_key": "...", "api_secret": "..."}.')
+        lf = LastFM(cfg["lastfm"], state.setdefault("lastfm", {}))
+        try:
+            lf.login()
+        except (PermissionError, requests.RequestException, ValueError, KeyError) as e:
+            sys.exit(f"Last.fm-Anmeldung fehlgeschlagen: {e}")
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nAbgebrochen.")
+        save_state()
+        return print(f"Angemeldet als {lf.cache['user']}. Ab jetzt scrobbelt jeder Sync.")
 
     errors = []
     if args.only in (None, "music"):
@@ -429,7 +575,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
             pl_items[p["title"]] = smart_items(plex, p, section)
 
     # Rückweg zuerst: was auf dem iPod gehört wurde, in Plex als gespielt melden
-    errors = scrobble_plays(plex, ipod, state, all_tracks, save_state, dry) if cfg.get("scrobble", True) else []
+    errors = scrobble_plays(plex, cfg.get("lastfm"), ipod, state, all_tracks, save_state, dry) if cfg.get("scrobble", True) else []
 
     if args.playlist:
         missing = [n for n in args.playlist if n not in pl_items]
