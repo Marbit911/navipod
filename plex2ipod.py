@@ -627,12 +627,14 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     # Umbenannte Titel: alte Datei gehört weg, sobald die neue liegt
     moved = [known[k]["path"] for k, _, _, rel, *_ in plan if k in known and known[k]["path"] != rel]
 
-    total = sum(p[2].get("size", 0) for p in plan)
+    new_bytes = sum(p[2].get("size", 0) for p in plan)
+    # Auch geänderte Tags gehen als ganze Datei auf den iPod (siehe unten)
+    total = new_bytes + sum(p[2].get("size", 0) for p in retag)
     free = shutil.disk_usage(ipod).free
     print(f"Plex: {len(all_tracks)} Titel, Auswahl: {len(wanted)}")
-    print(f"Zu kopieren: {len(plan)} ({human(total)}), nur Tags: {len(retag)}, "
+    print(f"Zu kopieren: {len(plan)} ({human(new_bytes)}), nur Tags: {len(retag)}, "
           f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
-    if total > free:
+    if new_bytes > free:
         sys.exit("Nicht genug Platz auf dem iPod.")
 
     covers: dict[str, bytes | None] = {}
@@ -666,7 +668,10 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     done_bytes, t0 = 0, time.time()
     # Pool zuletzt schließen, damit laufende Vorbereitungen fertig sind, bevor stage gelöscht wird
     with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
-        upcoming, pending = iter(plan), deque()
+        # Geänderte Tags laufen wie neue Titel: lokal taggen, als ganze Datei ersetzen. Direkt auf dem
+        # iPod umschreiben verschiebt Dateiinhalte an Ort und Stelle; bricht USB dabei ab, ist die
+        # Datei samt FAT-Kette kaputt.
+        upcoming, pending = iter(plan + retag), deque()
 
         def refill():
             while len(pending) < PREFETCH and (item := next(upcoming, None)):
@@ -681,18 +686,14 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
             if dry:
                 continue
             try:
-                if is_copy:
-                    refill()
-                    local, cover = pending.popleft().result()
-                    refill()
-                    try:
-                        atomic_copy(lambda tmp: shutil.copyfile(local, tmp), dst)
-                    finally:
-                        local.unlink(missing_ok=True)
-                    done_bytes += part.get("size", 0)
-                else:
-                    cover = cover_for(t)
-                    write_tags(dst, tags, cover, dst.suffix.lower())
+                refill()
+                local, cover = pending.popleft().result()
+                refill()
+                try:
+                    atomic_copy(lambda tmp: shutil.copyfile(local, tmp), dst)
+                finally:
+                    local.unlink(missing_ok=True)
+                done_bytes += part.get("size", 0)
                 if cover and not (dst.parent / "cover.jpg").exists():
                     (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
                 known[key] = {"path": rel, "part": part["key"], "tags": tag_hash}
