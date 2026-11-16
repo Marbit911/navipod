@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""ipod_watch: unter Windows plex2ipod starten, sobald der Rockbox-iPod angedockt wird.
+"""ipod_watch: plex2ipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
 
-Läuft unsichtbar im Hintergrund (pythonw), prüft alle paar Sekunden die Laufwerke,
-startet beim Andocken einmal den kompletten Sync und wirft den iPod danach aus,
-damit Rockbox den USB-Modus verlässt. Erst nach erneutem Andocken wird wieder gesynct.
+Läuft unsichtbar im Hintergrund (Windows: pythonw im Autostart, Linux: systemd-Benutzerdienst),
+prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync und
+wirft den iPod danach aus, damit Rockbox den USB-Modus verlässt. Erst nach erneutem Andocken
+wird wieder gesynct.
 
   py ipod_watch.py --install     # Autostart bei der Anmeldung einrichten und Wächter starten
   py ipod_watch.py --uninstall   # Autostart entfernen
   py ipod_watch.py               # Wächter im Vordergrund (zum Testen)
+
+Unter Linux entsprechend ./ipod_watch.py …
 
 Logs: logs/watch.log und logs/sync-<Datum>.log neben diesem Skript.
 """
@@ -29,6 +32,8 @@ SETTLE = 5        # Sekunden warten nach dem Erkennen, bis das Laufwerk bereit i
 KEEP_LOGS = 20    # so viele Sync-Logs bleiben liegen
 COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nicht wieder synct
 STARTUP_NAME = "plex2ipod-watch.pyw"
+UNIT_NAME = "plex2ipod-watch.service"
+WINDOWS = os.name == "nt"
 
 
 def log(msg: str):
@@ -40,7 +45,15 @@ def log(msg: str):
 
 
 def notify(title: str, msg: str):
-    """Windows-Benachrichtigung (Toast) über PowerShell, ohne Zusatzpakete. Fehler werden nur geloggt."""
+    """Desktop-Benachrichtigung ohne Zusatzpakete (Windows: Toast über PowerShell, Linux: notify-send).
+    Fehler werden nur geloggt."""
+    if not WINDOWS:
+        try:
+            subprocess.run(["notify-send", "-a", "plex2ipod", "-i", "multimedia-player", title, msg],
+                           capture_output=True, timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"Benachrichtigung fehlgeschlagen: {e}")
+        return
     ps = r"""
 $ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
@@ -64,6 +77,17 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
 
 
 def find_drive() -> str | None:
+    if not WINDOWS:
+        # der Desktop hängt den iPod selbst ein (udisks): /media/<Benutzer>/<Name>
+        user = os.environ.get("USER", "")
+        for base in (Path("/media") / user, Path("/run/media") / user):
+            try:
+                for p in sorted(base.iterdir()):
+                    if (p / ".rockbox").is_dir():
+                        return str(p)
+            except OSError:
+                pass
+        return None
     for letter in string.ascii_uppercase[2:]:  # A:/B: überspringen
         if os.path.isdir(f"{letter}:\\.rockbox"):
             return f"{letter}:"
@@ -86,8 +110,38 @@ def run_sync() -> int:
     return rc
 
 
+def eject_linux(mount: str) -> bool:
+    """Aushängen und Gerät abschalten (wie „Auswerfen“ in Dateien), über udisks ohne root."""
+    def run(*cmd: str) -> subprocess.CompletedProcess:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+
+    try:
+        part = run("findmnt", "-no", "SOURCE", mount).stdout.strip()
+        if not part:
+            return False
+        disk = run("lsblk", "-no", "PKNAME", part).stdout.strip()
+        # Aushängen klappt nur, wenn keine Datei mehr offen ist (z. B. Terminal im Ordner): kurz wiederholen
+        for _ in range(10):
+            r = run("udisksctl", "unmount", "-b", part)
+            if r.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            log(f"Aushängen fehlgeschlagen: {r.stderr.strip()}")
+            return False
+        r = run("udisksctl", "power-off", "-b", f"/dev/{disk}" if disk else part)
+        if r.returncode != 0:
+            log(f"Abschalten fehlgeschlagen: {r.stderr.strip()}")
+        return True  # ausgehängt ist er, abstecken ist damit sicher
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"Auswerfen fehlgeschlagen: {e}")
+        return False
+
+
 def eject(drive: str) -> bool:
     """Laufwerk sperren, aushängen und auswerfen (wie „Auswerfen“ im Explorer)."""
+    if not WINDOWS:
+        return eject_linux(drive)
     import ctypes
     from ctypes import wintypes
 
@@ -129,14 +183,20 @@ def eject(drive: str) -> bool:
 def gone(drive: str, wait: int = 10) -> bool:
     """True, sobald das Laufwerk wirklich verschwunden ist (Auswerfen kann „klappen“, ohne dass es weg ist)."""
     for _ in range(wait):
-        if not os.path.isdir(drive + "\\.rockbox"):
+        if not os.path.isdir(os.path.join(drive + os.sep, ".rockbox")):
             return True
         time.sleep(1)
     return False
 
 
 def eject_shell(drive: str) -> bool:
-    """Ausweichweg über den Explorer."""
+    """Ausweichweg über den Explorer (Linux: über gio, wie die Dateiverwaltung)."""
+    if not WINDOWS:
+        try:
+            subprocess.run(["gio", "mount", "-e", drive], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return gone(drive)
     ps = f"(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{drive}').InvokeVerb('Eject')"
     subprocess.call(["powershell", "-NoProfile", "-Command", ps],
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -145,10 +205,14 @@ def eject_shell(drive: str) -> bool:
 
 def single_instance():
     """Nur ein Wächter gleichzeitig; die Sperre hält, solange der Prozess läuft."""
-    import msvcrt
     f = open(LOG_DIR / "watch.lock", "w")
     try:
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        if WINDOWS:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit("Wächter läuft schon.")
     return f
@@ -158,7 +222,47 @@ def startup_file() -> Path:
     return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / STARTUP_NAME
 
 
+def unit_file() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "systemd/user" / UNIT_NAME
+
+
+def systemctl(*args: str) -> int:
+    return subprocess.call(["systemctl", "--user", *args])
+
+
+def install_linux():
+    # Benutzerdienst: startet mit der Anmeldung, läuft in der Sitzung (Benachrichtigungen, udisks)
+    unit_file().parent.mkdir(parents=True, exist_ok=True)
+    unit_file().write_text(f"""[Unit]
+Description=plex2ipod: Sync beim Andocken des iPods
+
+[Service]
+ExecStart="{sys.executable}" "{HERE / 'ipod_watch.py'}"
+WorkingDirectory={HERE}
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+""", encoding="utf-8")
+    print(f"Dienst eingerichtet: {unit_file()}")
+    systemctl("daemon-reload")
+    if systemctl("enable", UNIT_NAME) or systemctl("restart", UNIT_NAME):
+        sys.exit("Dienst ließ sich nicht starten, siehe: systemctl --user status " + UNIT_NAME)
+    print("Wächter läuft. Log: " + str(LOG_DIR / "watch.log"))
+
+
+def uninstall_linux():
+    systemctl("disable", "--now", UNIT_NAME)
+    unit_file().unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    print("Dienst gestoppt und entfernt.")
+
+
 def install():
+    if not WINDOWS:
+        return install_linux()
     # .pyw im Autostart-Ordner wird bei der Anmeldung ohne Fenster von pythonw ausgeführt
     startup_file().write_text(f"import runpy\nrunpy.run_path({str(HERE / 'ipod_watch.py')!r}, "
                               f"run_name='__main__')\n", encoding="utf-8")
@@ -168,15 +272,15 @@ def install():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="plex2ipod beim Andocken des iPods starten (Windows).")
+    ap = argparse.ArgumentParser(description="plex2ipod beim Andocken des iPods starten.")
     ap.add_argument("--install", action="store_true", help="Autostart einrichten und Wächter starten")
     ap.add_argument("--uninstall", action="store_true", help="Autostart entfernen")
     args = ap.parse_args()
-    if os.name != "nt":
-        sys.exit("ipod_watch ist nur für Windows.")
     LOG_DIR.mkdir(exist_ok=True)
     if args.install:
         return install()
+    if args.uninstall and not WINDOWS:
+        return uninstall_linux()
     if args.uninstall:
         startup_file().unlink(missing_ok=True)
         return print("Autostart entfernt. Ein laufender Wächter endet bei der nächsten Abmeldung.")
@@ -212,7 +316,7 @@ def main():
                 notify("plex2ipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
                 log("Auswerfen fehlgeschlagen, Laufwerk noch da – nächster Sync erst nach Ab- und Anstecken")
-                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte im Explorer auswerfen "
+                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
                                     "und abstecken.")
         present = drive
         time.sleep(POLL)

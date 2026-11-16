@@ -129,6 +129,21 @@ py ipod_watch.py --install     # Autostart einrichten und Wächter starten
 - Der State liegt auf dem iPod, Linux und Windows können sich also abwechseln.
 
 ## Danach
+## Linux (Ubuntu): automatisch beim Andocken
+
+Derselbe Wächter läuft unter Linux als systemd-Benutzerdienst. Sobald der Desktop den iPod einhängt,
+startet einmal der komplette Sync, danach wird der iPod ausgehängt und abgeschaltet.
+
+```
+./ipod_watch.py --install      # Dienst einrichten und starten (ab dann bei jeder Anmeldung)
+./ipod_watch.py --uninstall    # Dienst stoppen und entfernen
+systemctl --user status plex2ipod-watch.service
+```
+
+- Logs, Benachrichtigungen, einmal pro Andocken und die 10-Minuten-Sperre funktionieren wie unter Windows.
+- Der iPod lässt sich nur auswerfen, wenn nichts mehr darauf zugreift. Ein offenes Fenster der Dateiverwaltung oder ein Terminal im iPod-Ordner blockiert das. Dann steht es in `watch.log`, und du wirfst ihn von Hand aus.
+- Nach Änderungen an `ipod_watch.py`: `systemctl --user restart plex2ipod-watch.service`.
+
 
 Auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
 
