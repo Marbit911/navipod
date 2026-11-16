@@ -24,13 +24,14 @@ Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
 
 ## Gehörtes zurückmelden (Scrobbeln an Plex und Last.fm)
 
-Rockbox schreibt gehörte Titel nach `/.scrobbler.log` (Einstellungen → Wiedergabe → Last.fm-Protokoll → An, danach neu starten).
+Rockbox schreibt jede Wiedergabe nach `/.rockbox/playback.log` (in den Wiedergabe-Einstellungen das Wiedergabeprotokoll einschalten; in `/.rockbox/config.cfg` steht dann `play log: on`).
 Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel weiter.
+Das Last.fm-Plugin von Rockbox und sein `/.scrobbler.log` braucht es dafür nicht (seit Rockbox 4.0 schreibt das Plugin nur noch auf Knopfdruck).
 
-- Gemeldet wird nur, was Rockbox als gehört wertet (mehr als die Hälfte gespielt). Übersprungene Titel zählen nicht.
-- Zugeordnet wird über Künstler, Album und Titel, also die Tags, die das Skript aus Plex geschrieben hat.
-- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Musik, die Plex nicht kennt, wird einmal aufgelistet und nicht gemeldet.
-- Wie weit das Log gelesen wurde, steht im State, getrennt für Plex und Last.fm. So wird nichts doppelt gemeldet. Das Log selbst bleibt unverändert.
+- Gemeldet wird, was mindestens zur Hälfte gespielt wurde und länger als 30 Sekunden ist. Übersprungene Titel zählen nicht.
+- Zugeordnet wird über den Dateipfad: das Skript weiß, welche Datei zu welchem Plex-Titel gehört.
+- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Gehörte Dateien, die nicht mehr auf dem iPod liegen oder nicht aus Plex stammen, werden einmal aufgelistet und nicht gemeldet.
+- Was schon gemeldet wurde, steht im State, getrennt für Plex und Last.fm. So wird nichts doppelt gemeldet, auch wenn du im Plugin doch einmal exportierst. Die Logs selbst bleiben unverändert.
 - Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde.
 - Ganz abschalten: `"scrobble": false` in `config.json`.
 
@@ -128,7 +129,6 @@ py ipod_watch.py --install     # Autostart einrichten und Wächter starten
 - Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Plex, das geht auch, nur langsamer.
 - Der State liegt auf dem iPod, Linux und Windows können sich also abwechseln.
 
-## Danach
 ## Linux (Ubuntu): automatisch beim Andocken
 
 Derselbe Wächter läuft unter Linux als systemd-Benutzerdienst. Sobald der Desktop den iPod einhängt,
@@ -144,6 +144,7 @@ systemctl --user status plex2ipod-watch.service
 - Der iPod lässt sich nur auswerfen, wenn nichts mehr darauf zugreift. Ein offenes Fenster der Dateiverwaltung oder ein Terminal im iPod-Ordner blockiert das. Dann steht es in `watch.log`, und du wirfst ihn von Hand aus.
 - Nach Änderungen an `ipod_watch.py`: `systemctl --user restart plex2ipod-watch.service`.
 
+## Danach
 
 Auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
 

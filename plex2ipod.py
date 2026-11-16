@@ -25,8 +25,8 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
       "source": "up_next",                       # optional, oder "starred"
       "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
     },
-    "scrobble": true,                            # optional, Rockbox-.scrobbler.log -> Plex (Standard an)
-    "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, .scrobbler.log -> Last.fm
+    "scrobble": true,                            # optional, Rockbox-playback.log -> Plex (Standard an)
+    "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, playback.log -> Last.fm
   }
 
 Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
@@ -281,7 +281,7 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-# ── Scrobbeln (Rockbox-.scrobbler.log -> Plex und Last.fm) ──────────────
+# ── Scrobbeln (Rockbox-playback.log -> Plex und Last.fm) ────────────────
 
 class LastFM:
     """Last.fm-API 2.0. Der Sitzungsschlüssel läuft nicht ab und liegt im State auf dem iPod."""
@@ -347,21 +347,40 @@ class LastFM:
         return int(self.call("track.scrobble", **params)["scrobbles"]["@attr"]["accepted"])
 
 
-def norm(s: str) -> str:
-    return unicodedata.normalize("NFKC", s).casefold().strip()
+def log_rel(path: str) -> str:
+    """Pfad aus dem Rockbox-Log relativ zum iPod. Rockbox schreibt mal /Music/…, mal /<HDD0>/Music/…"""
+    return re.sub(r"^/<HDD0>", "", path).lstrip("/")
 
 
-def read_scrobbles(log: Path, start: int) -> list[tuple[int, list[str]]]:
-    """Neue Zeilen des Audioscrobbler-Logs ab Byte `start` als (Ende der Zeile, Felder).
-    Felder: Künstler, Album, Titel, Nummer, Länge, Wertung (L = gehört, S = übersprungen), Zeit, MBID."""
-    data = log.read_bytes()
-    out, pos = [], start
-    # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
-    while (end := data.find(b"\n", pos) + 1) > 0:
-        line = data[pos:end].decode("utf-8", "replace").rstrip("\r\n")
-        out.append((end, [] if line.startswith("#") else line.split("\t")))
-        pos = end
-    return out
+def read_plays(ipod: Path) -> list[tuple[str, int, int, int, str]]:
+    """Gehörte Musik aus den Rockbox-Wiedergabelogs (/.rockbox/playback*.log) als
+    (Kennung, Ende, gespielt in ms, Länge in ms, Pfad), nach Zeit sortiert.
+    Zeilen: timestamp:elapsed(ms):length(ms):/pfad. Hat das Last.fm-Plugin ein Log exportiert,
+    steht davor ein Zeichen (' ', '!' oder '@'). Gehört heißt wie bei Last.fm: mindestens die
+    Hälfte gespielt und länger als 30 Sekunden."""
+    rows = []
+    for log in (ipod / ".rockbox").glob("playback*.log"):
+        data = log.read_bytes()
+        prev = None  # (Pfad, gespielt, gezählt) der Zeile davor
+        # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
+        for line in data[:data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines():
+            parts = line.lstrip(" !@").split(":", 3)
+            if line.startswith("#") or len(parts) != 4:
+                continue
+            try:
+                ts, elapsed, length = (int(x) for x in parts[:3])
+            except ValueError:
+                continue
+            rel = unicodedata.normalize("NFC", log_rel(parts[3]))
+            # Pause, Ausschalten, Weiterhören: Rockbox schreibt denselben Titel zweimal, nur der letzte zählt
+            if prev and prev[2] and prev[0] == rel and prev[1] < min(elapsed, 0.9 * length):
+                rows.pop()
+            heard = rel.startswith(MUSIC_DIR + "/") and length > 30000 and 2 * elapsed >= length
+            if heard:
+                ident = hashlib.sha1(":".join(parts).encode("utf-8")).hexdigest()[:12]
+                rows.append((ident, ts, elapsed, length, rel))
+            prev = (rel, elapsed, heard)
+    return sorted(rows, key=lambda r: r[1])
 
 
 def play_times(plays: list[list[str]], now: int) -> list[int]:
@@ -383,63 +402,58 @@ def play_times(plays: list[list[str]], now: int) -> list[int]:
 
 def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all_tracks: dict,
                    save_state, dry: bool) -> list[str]:
-    """Auf dem iPod gehörte Titel (Wertung L im .scrobbler.log) in Plex als gespielt melden und,
-    wenn eingerichtet, an Last.fm senden. Wie weit das Log je Ziel schon gelesen wurde, steht
-    im State, so wird nichts doppelt gemeldet."""
-    log = ipod / SCROBBLE_LOG
-    if not log.is_file():
-        return []
+    """Auf dem iPod gehörte Titel (Rockbox-Wiedergabelog) in Plex als gespielt melden und,
+    wenn eingerichtet, an Last.fm senden. Was je Ziel schon gemeldet wurde, steht im State,
+    so wird nichts doppelt gemeldet, auch wenn Rockbox oder das Last.fm-Plugin die Logs umbenennt."""
     if lf_cfg and not (lf_cfg.get("api_key") and lf_cfg.get("api_secret")):
         print('Last.fm übersprungen: in config.json fehlt "api_key" oder "api_secret".', file=sys.stderr)
         lf_cfg = None
+    rows = read_plays(ipod)
     cache = state.setdefault("scrobble", {})
-    targets = ["offset"] + (["lastfm"] if lf_cfg else [])  # "offset" ist der Lesestand für Plex
-    size = log.stat().st_size
-    for t in targets:
-        if cache.get(t, 0) > size:  # Log wurde gelöscht und neu angefangen
-            cache[t] = 0
-    rows = read_scrobbles(log, min(cache.get(t, 0) for t in targets))
-    if not rows:
-        print("Scrobbler-Log: nichts Neues.")
+    if "done" not in cache:
+        # Umstieg vom .scrobbler.log (Lesestand "offset" für Plex, "lastfm" für Last.fm):
+        # was daraus schon gemeldet wurde, gilt als erledigt. Die alten Einträge bleiben stehen.
+        old = (ipod / SCROBBLE_LOG).read_bytes() if (ipod / SCROBBLE_LOG).is_file() else b""
+        cache["done"] = {}
+        for t, k in (("plex", "offset"), ("lastfm", "lastfm")):
+            fields = (line.split("\t") for line in old[:cache.get(k, 0)].decode("utf-8", "replace").splitlines())
+            until = max((int(f[6]) for f in fields if len(f) >= 7 and f[6].isdigit()), default=0)
+            cache["done"][t] = [r[0] for r in rows if r[1] <= until]
+    done = cache["done"]
+    targets = ["plex"] + (["lastfm"] if lf_cfg else [])
+    seen = {t: set(done.setdefault(t, [])) for t in targets}
+    new = [r for r in rows if any(r[0] not in seen[t] for t in targets)]
+    if not new:
+        print("Wiedergabelog: nichts Neues.")
         return []
 
-    # Die Tags auf dem iPod stammen aus Plex (build_tags), also darüber zuordnen.
-    # Titel, die auf dem iPod liegen, zuerst eintragen: sie gewinnen bei Dubletten.
-    exact, loose = {}, {}
-    for key in sorted(all_tracks, key=lambda k: k not in state["tracks"]):
-        t = all_tracks[key]
-        title, album = norm(t.get("title", "")), norm(t.get("parentTitle", ""))
-        for artist in {norm(t.get("originalTitle") or t.get("grandparentTitle", "")),
-                       norm(t.get("grandparentTitle", ""))}:
-            exact.setdefault((artist, album, title), key)
-            loose.setdefault((artist, title), key)
-
-    # Podcasts und Hörbücher stehen auch im Log, sind aber keine Musik aus Plex
-    other = ({norm(v.get("album", "")) for v in state["podcasts"].values()}
-             | {norm(v.get("title", "")) for v in state["books"].values()})
-    plays, unknown = [], []  # plays: (Ende der Zeile, Felder, Plex-Key)
-    for end, f in rows:
-        if len(f) >= 7 and f[5] == "L":
-            artist, album, title = (norm(x) for x in f[:3])
-            key = exact.get((artist, album, title)) or loose.get((artist, title))
-            if key:
-                plays.append((end, f, key))
-            elif album not in other and f[0] != "<Untagged>":
-                unknown.append(f"{f[0]} – {f[2]}")
+    # Zuordnung über den Pfad: der State weiß, welche Datei zu welchem Plex-Titel gehört.
+    # Die Felder sind die des Audioscrobbler-Logs: Künstler, Album, Titel, Nummer, Länge, Wertung, Start.
+    by_path = {unicodedata.normalize("NFC", v["path"]): k for k, v in state["tracks"].items()}
+    plays, unknown = [], []  # plays: (Kennung, Felder, Plex-Key)
+    for ident, ts, elapsed, length, rel in new:
+        key = by_path.get(rel)
+        if key in all_tracks:
+            t = all_tracks[key]
+            plays.append((ident, [t.get("originalTitle") or t.get("grandparentTitle", ""), t.get("parentTitle", ""),
+                                  t.get("title", ""), str(t.get("index", "")), str(length // 1000), "L",
+                                  str(ts - elapsed // 1000)], key))
+        else:
+            unknown.append(rel[len(MUSIC_DIR) + 1:])
     for _, f, _ in plays:
         print(f"gehört: {f[0]} – {f[2]}")
-    last = rows[-1][0]
+    everything = [r[0] for r in rows]  # nach einem vollständigen Lauf: alles erledigt, Verschwundenes vergessen
     errors = []
 
     # Plex: Wiedergabezähler
-    todo = [p for p in plays if p[0] > cache.get("offset", 0)]
+    todo = [p for p in plays if p[0] not in seen["plex"]]
     try:
-        for end, _, key in todo:
+        for ident, _, key in todo:
             if not dry:
                 plex.scrobble(key)
-            cache["offset"] = end
-        cache["offset"] = last
-        print(f"Scrobbler-Log: {len(todo)} gehörte Titel an Plex gemeldet.")
+            done["plex"].append(ident)
+        done["plex"] = everything
+        print(f"Wiedergabelog: {len(todo)} gehörte Titel an Plex gemeldet.")
     except requests.RequestException as e:
         # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
         print(f"Scrobbeln an Plex abgebrochen: {e}", file=sys.stderr)
@@ -450,7 +464,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
     if lf_cfg:
         lf_cache = state.setdefault("lastfm", {})
         lf = LastFM(lf_cfg, lf_cache)
-        todo = [p for p in plays if p[0] > cache.get("lastfm", 0)]
+        todo = [p for p in plays if p[0] not in seen["lastfm"]]
         times = play_times([f for _, f, _ in todo], int(time.time()))
         if not lf_cache.get("session"):
             print("Last.fm ist noch nicht freigegeben – einmal ./plex2ipod.py --lastfm-login ausführen. "
@@ -463,9 +477,9 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
                     batch = todo[i:i + lf.BATCH]
                     if not dry:
                         accepted += lf.scrobble([(f, ts) for (_, f, _), ts in zip(batch, times[i:])])
-                        cache["lastfm"] = batch[-1][0]
-                cache["lastfm"] = last
-                print(f"Scrobbler-Log: {len(todo)} gehörte Titel an Last.fm gesendet"
+                    done["lastfm"] += [p[0] for p in batch]
+                done["lastfm"] = everything
+                print(f"Wiedergabelog: {len(todo)} gehörte Titel an Last.fm gesendet"
                       + (f", {accepted} angenommen." if not dry else "."))
             except PermissionError as e:
                 print(f"{e} – bitte ./plex2ipod.py --lastfm-login ausführen.", file=sys.stderr)
@@ -476,7 +490,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         save_state()
 
     if unknown:
-        print(f"   {len(unknown)} gehörte Titel nicht in Plex gefunden:")
+        print(f"   {len(unknown)} gehörte Titel nicht mehr auf dem iPod oder nicht aus Plex:")
     for u in dict.fromkeys(unknown):
         print(f"   ? {u}")
     return errors
@@ -916,7 +930,7 @@ def played_from_log(ipod: Path, offsets: dict, by_path: dict) -> tuple[set[str],
                 elapsed, length = int(parts[1]), int(parts[2])
             except ValueError:
                 continue
-            uuid = by_path.get(parts[3].lstrip("/"))
+            uuid = by_path.get(log_rel(parts[3]))
             if uuid and length and elapsed >= 0.9 * length:
                 played.add(uuid)
         new_offsets[key] = end
