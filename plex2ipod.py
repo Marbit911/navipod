@@ -131,7 +131,8 @@ class Plex:
     def image(self, path: str) -> bytes | None:
         try:
             r = self.s.get(self.url + "/photo/:/transcode",
-                           params={"url": path, "width": 500, "height": 500, "minSize": 1},
+                           # format=jpeg: sonst liefert Plex PNG-Cover unverändert, Rockbox liest nur JPEG
+                           params={"url": path, "width": 500, "height": 500, "minSize": 1, "format": "jpeg"},
                            headers={"Accept": "image/jpeg"}, timeout=60)
             r.raise_for_status()
             return r.content
@@ -209,7 +210,11 @@ def local_source(part: dict, roots: dict) -> Path | None:
 
 
 def build_tags(track: dict, album: dict) -> dict:
-    artist = track.get("originalTitle") or track.get("grandparentTitle", "")
+    # Album-Künstler als Künstler: sonst legt die Rockbox-Datenbank für jede Feature-Schreibweise
+    # („X feat. Y“, „X/Y“) einen eigenen Künstler an. Nur Sampler behalten den Titel-Künstler.
+    artist = track.get("grandparentTitle", "")
+    if artist == "Various Artists":
+        artist = track.get("originalTitle") or artist
     tags = {
         "title": track.get("title", ""),
         "artist": artist,
