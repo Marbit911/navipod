@@ -67,6 +67,8 @@ PODCAST_DIR = "Podcasts"
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".alac", ".wma"}
 PREFETCH = 3  # so viele Titel werden lokal vorbereitet, während der iPod schreibt
 RETRIES = 3   # so oft wird ein abgebrochener Download erneut versucht
+LOCK_PATH = Path(__file__).resolve().parent / "logs" / "sync.lock"
+SYNC_BUSY = 75  # Exit-Code, wenn schon ein Sync läuft; ipod_watch.py wirft den iPod dann nicht aus
 
 
 def fetch(s: requests.Session, url: str, dst: Path, **params):
@@ -503,6 +505,24 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
 
 # ── Sync ────────────────────────────────────────────────────────────────
 
+def single_run():
+    """Nur ein Sync gleichzeitig (Wächter oder von Hand): zwei Läufe überschreiben sich
+    gegenseitig die .part-Dateien und den State. Die Sperre hält, solange der Prozess läuft."""
+    LOCK_PATH.parent.mkdir(exist_ok=True)
+    f = open(LOCK_PATH, "w")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Es läuft schon ein Sync (Wächter oder von Hand) – abgebrochen.", file=sys.stderr)
+        sys.exit(SYNC_BUSY)
+    return f
+
+
 def main():
     ap = argparse.ArgumentParser(description="Plex-Musik auf den iPod (Rockbox) synchronisieren.")
     ap.add_argument("-n", "--dry-run", action="store_true", help="nur anzeigen, nichts ändern")
@@ -519,6 +539,7 @@ def main():
     ap.add_argument("--lastfm-login", action="store_true",
                     help="einmalig: Zugriff auf dein Last.fm-Konto im Browser freigeben")
     args = ap.parse_args()
+    lock = None if args.dry_run else single_run()  # noqa: F841 - muss offen bleiben
 
     if not CONFIG_PATH.exists():
         sys.exit(f"Konfiguration fehlt: {CONFIG_PATH}")

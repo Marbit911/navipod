@@ -2,7 +2,8 @@
 """ipod_watch: plex2ipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
 
 Läuft unsichtbar im Hintergrund (Windows: pythonw im Autostart, Linux: systemd-Benutzerdienst),
-prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync und
+prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync (und
+öffnet dazu ein Terminal, das den Fortschritt live zeigt, siehe SHOW_TERMINAL) und
 wirft den iPod danach aus, damit Rockbox den USB-Modus verlässt. Erst nach erneutem Andocken
 wird wieder gesynct.
 
@@ -34,6 +35,8 @@ COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nic
 STARTUP_NAME = "plex2ipod-watch.pyw"
 UNIT_NAME = "plex2ipod-watch.service"
 WINDOWS = os.name == "nt"
+SYNC_BUSY = 75  # Exit-Code von plex2ipod.py, wenn schon ein Sync läuft
+SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
 
 
 def log(msg: str):
@@ -94,17 +97,46 @@ def find_drive() -> str | None:
     return None
 
 
+def show_log(path: Path, pid: int):
+    """Terminalfenster öffnen, das das Sync-Log live mitliest (Linux: bis der Sync endet).
+    Der Sync selbst läuft unabhängig davon; schließt man das Fenster, geht nichts verloren."""
+    if WINDOWS:
+        ps = "Get-Content -LiteralPath $env:P2I_LOG -Encoding UTF8 -Wait"
+        cmds = [["powershell", "-NoProfile", "-NoExit", "-Command", ps]]
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    else:
+        sh = ('tail -n +1 -f --pid="$P2I_PID" "$P2I_LOG"; echo; '
+              'read -rp "Sync beendet – Enter schließt das Fenster. "')
+        cmds = [["gnome-terminal", "--title=plex2ipod", "--", "bash", "-c", sh],
+                ["x-terminal-emulator", "-e", "bash", "-c", sh],
+                ["xterm", "-T", "plex2ipod", "-e", "bash", "-c", sh]]
+        flags = 0
+    env = dict(os.environ, P2I_LOG=str(path), P2I_PID=str(pid))
+    for cmd in cmds:
+        try:
+            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=not WINDOWS,
+                             creationflags=flags)
+            return
+        except OSError:
+            continue
+    log("Kein Terminal gefunden – Fortschritt nur im Sync-Log")
+
+
 def run_sync() -> int:
     """plex2ipod komplett laufen lassen, Ausgabe ins Sync-Log."""
     exe = Path(sys.executable)
     if exe.name.lower() == "python.exe" and (exe.parent / "pythonw.exe").exists():
         exe = exe.parent / "pythonw.exe"  # kein Konsolenfenster
     path = LOG_DIR / f"sync-{time.strftime('%Y-%m-%d_%H%M%S')}.log"
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
     with open(path, "w", encoding="utf-8") as out:
-        rc = subprocess.call([str(exe), str(HERE / "plex2ipod.py")], cwd=HERE, env=env,
-                             stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        proc = subprocess.Popen([str(exe), str(HERE / "plex2ipod.py")], cwd=HERE, env=env,
+                                stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if SHOW_TERMINAL:
+            show_log(path, proc.pid)
+        rc = proc.wait()
     for old in sorted(LOG_DIR.glob("sync-*.log"))[:-KEEP_LOGS]:
         old.unlink(missing_ok=True)
     return rc
@@ -304,12 +336,20 @@ def main():
             try:
                 rc = run_sync()
                 result = "Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc})"
-                log(result if rc == 0 else result + ", siehe Sync-Log")
-                failed = rc != 0
+                failed = rc not in (0, SYNC_BUSY)
             except OSError as e:
-                result = "Sync konnte nicht starten"
+                rc, result = None, "Sync konnte nicht starten"
                 log(f"{result}: {e}")
                 failed = True
+            if rc == SYNC_BUSY:
+                # ein Sync von Hand läuft noch: nicht auswerfen, sonst bricht er mittendrin ab
+                log("Es läuft schon ein Sync von Hand – iPod bleibt eingehängt")
+                notify("plex2ipod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
+                present = drive
+                time.sleep(POLL)
+                continue
+            if rc is not None:
+                log(result if rc == 0 else result + ", siehe Sync-Log")
             last = time.time()
             if (eject(drive) and gone(drive)) or eject_shell(drive):
                 log("iPod ausgeworfen")
