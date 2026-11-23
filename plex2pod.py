@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""plex2ipod: Plex-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
+"""plex2pod: Plex-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
 
 Plex ist die einzige Quelle der Wahrheit: Dateien kommen vom Plex-Server
 (oder, falls vorhanden, schneller aus einem lokalen Spiegel desselben Ordners),
@@ -29,7 +29,7 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
     "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, playback.log -> Last.fm
   }
 
-Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
+Status auf dem iPod: /.plex2pod.json (welche Datei zu welchem Plex-Track gehört).
 """
 
 from __future__ import annotations
@@ -58,7 +58,8 @@ from mutagen.id3 import ID3, APIC, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
-STATE_NAME = ".plex2ipod.json"
+STATE_NAME = ".plex2pod.json"
+OLD_STATE_NAME = ".plex2ipod.json"  # früherer Name, wird beim ersten Speichern ersetzt
 SCROBBLE_LOG = ".scrobbler.log"
 MUSIC_DIR = "Music"
 PLAYLIST_DIR = "Playlists"
@@ -474,7 +475,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         todo = [p for p in plays if p[0] not in seen["lastfm"]]
         times = play_times([f for _, f, _ in todo], int(time.time()))
         if not lf_cache.get("session"):
-            print("Last.fm ist noch nicht freigegeben – einmal ./plex2ipod.py --lastfm-login ausführen. "
+            print("Last.fm ist noch nicht freigegeben – einmal ./plex2pod.py --lastfm-login ausführen. "
                   f"{len(todo)} Titel warten.", file=sys.stderr)
             errors.append("Last.fm: nicht angemeldet (--lastfm-login)")
         else:
@@ -489,7 +490,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
                 print(f"Wiedergabelog: {len(todo)} gehörte Titel an Last.fm gesendet"
                       + (f", {accepted} angenommen." if not dry else "."))
             except PermissionError as e:
-                print(f"{e} – bitte ./plex2ipod.py --lastfm-login ausführen.", file=sys.stderr)
+                print(f"{e} – bitte ./plex2pod.py --lastfm-login ausführen.", file=sys.stderr)
                 errors.append(str(e))
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"Scrobbeln an Last.fm abgebrochen: {e}", file=sys.stderr)
@@ -548,8 +549,9 @@ def main():
     dry = args.dry_run
     print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
 
-    state_path = ipod / STATE_NAME
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    state_path, old_state = ipod / STATE_NAME, ipod / OLD_STATE_NAME
+    src = state_path if state_path.exists() else old_state
+    state = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
     state.setdefault("tracks", {})
     state.setdefault("books", {})
     state.setdefault("podcasts", {})
@@ -559,6 +561,7 @@ def main():
             tmp = state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(tmp, state_path)
+            old_state.unlink(missing_ok=True)
 
     if args.lastfm_login:
         if not (cfg.get("lastfm", {}).get("api_key") and cfg["lastfm"].get("api_secret")):
@@ -688,7 +691,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
 
     done_bytes, t0 = 0, time.time()
     # Pool zuletzt schließen, damit laufende Vorbereitungen fertig sind, bevor stage gelöscht wird
-    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
+    with tempfile.TemporaryDirectory(prefix="plex2pod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
         # Geänderte Tags laufen wie neue Titel: lokal taggen, als ganze Datei ersetzen. Direkt auf dem
         # iPod umschreiben verschiebt Dateiinhalte an Ort und Stelle; bricht USB dabei ab, ist die
         # Datei samt FAT-Kette kaputt.
@@ -1048,7 +1051,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                 pass
 
     covers: dict[str, bytes | None] = {}
-    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage:
+    with tempfile.TemporaryDirectory(prefix="plex2pod-") as stage:
         for i, (uuid, e, rel, tags, size) in enumerate(todo, 1):
             print(f"[{i}/{len(todo)}] lade {rel[len(PODCAST_DIR) + 1:]}" + (f" ({human(size)})" if size else ""),
                   flush=True)

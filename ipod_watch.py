@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ipod_watch: plex2ipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
+"""ipod_watch: plex2pod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
 
 Läuft unsichtbar im Hintergrund (Windows: pythonw im Autostart, Linux: systemd-Benutzerdienst),
 prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync (und
@@ -32,10 +32,12 @@ POLL = 5          # Sekunden zwischen zwei Laufwerksprüfungen
 SETTLE = 5        # Sekunden warten nach dem Erkennen, bis das Laufwerk bereit ist
 KEEP_LOGS = 20    # so viele Sync-Logs bleiben liegen
 COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nicht wieder synct
-STARTUP_NAME = "plex2ipod-watch.pyw"
-UNIT_NAME = "plex2ipod-watch.service"
+STARTUP_NAME = "plex2pod-watch.pyw"
+OLD_STARTUP_NAME = "plex2ipod-watch.pyw"  # früherer Name, --install/--uninstall räumen ihn weg
+UNIT_NAME = "plex2pod-watch.service"
+OLD_UNIT_NAME = "plex2ipod-watch.service"
 WINDOWS = os.name == "nt"
-SYNC_BUSY = 75  # Exit-Code von plex2ipod.py, wenn schon ein Sync läuft
+SYNC_BUSY = 75  # Exit-Code von plex2pod.py, wenn schon ein Sync läuft
 SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
 
 
@@ -52,7 +54,7 @@ def notify(title: str, msg: str):
     Fehler werden nur geloggt."""
     if not WINDOWS:
         try:
-            subprocess.run(["notify-send", "-a", "plex2ipod", "-i", "multimedia-player", title, msg],
+            subprocess.run(["notify-send", "-a", "plex2pod", "-i", "multimedia-player", title, msg],
                            capture_output=True, timeout=30, check=True)
         except (OSError, subprocess.SubprocessError) as e:
             log(f"Benachrichtigung fehlgeschlagen: {e}")
@@ -98,25 +100,41 @@ def find_drive() -> str | None:
 
 
 def show_log(path: Path, pid: int):
-    """Terminalfenster öffnen, das das Sync-Log live mitliest (Linux: bis der Sync endet).
+    """Terminalfenster öffnen, das das Sync-Log live mitliest, bis der Sync endet.
     Der Sync selbst läuft unabhängig davon; schließt man das Fenster, geht nichts verloren."""
     if WINDOWS:
-        ps = "Get-Content -LiteralPath $env:P2I_LOG -Encoding UTF8 -Wait"
-        cmds = [["powershell", "-NoProfile", "-NoExit", "-Command", ps]]
+        # wie tail -f --pid: lesen, bis der Sync-Prozess beendet und das Log leer gelesen ist
+        ps = r"""
+$Host.UI.RawUI.WindowTitle = 'plex2pod'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$p = Get-Process -Id $env:P2I_PID -ErrorAction SilentlyContinue
+$fs = [IO.File]::Open($env:P2I_LOG, 'Open', 'Read', 'ReadWrite')
+$r = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+while ($true) {
+    $done = (-not $p) -or $p.HasExited
+    $s = $r.ReadToEnd()
+    if ($s) { [Console]::Write($s) } elseif ($done) { break } else { Start-Sleep -Milliseconds 300 }
+}
+$r.Close()
+Write-Host ''
+Read-Host 'Sync beendet – Enter schließt das Fenster' > $null
+"""
+        cmds = [["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]]
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     else:
         sh = ('tail -n +1 -f --pid="$P2I_PID" "$P2I_LOG"; echo; '
               'read -rp "Sync beendet – Enter schließt das Fenster. "')
-        cmds = [["gnome-terminal", "--title=plex2ipod", "--", "bash", "-c", sh],
+        cmds = [["gnome-terminal", "--title=plex2pod", "--", "bash", "-c", sh],
                 ["x-terminal-emulator", "-e", "bash", "-c", sh],
-                ["xterm", "-T", "plex2ipod", "-e", "bash", "-c", sh]]
+                ["xterm", "-T", "plex2pod", "-e", "bash", "-c", sh]]
         flags = 0
     env = dict(os.environ, P2I_LOG=str(path), P2I_PID=str(pid))
+    # Windows: Ein-/Ausgabe gehören der neuen Konsole, sonst sieht man nichts und Read-Host endet sofort
+    io = None if WINDOWS else subprocess.DEVNULL
     for cmd in cmds:
         try:
-            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=not WINDOWS,
-                             creationflags=flags)
+            subprocess.Popen(cmd, env=env, stdin=io, stdout=io, stderr=io,
+                             start_new_session=not WINDOWS, creationflags=flags)
             return
         except OSError:
             continue
@@ -124,14 +142,14 @@ def show_log(path: Path, pid: int):
 
 
 def run_sync() -> int:
-    """plex2ipod komplett laufen lassen, Ausgabe ins Sync-Log."""
+    """plex2pod komplett laufen lassen, Ausgabe ins Sync-Log."""
     exe = Path(sys.executable)
     if exe.name.lower() == "python.exe" and (exe.parent / "pythonw.exe").exists():
         exe = exe.parent / "pythonw.exe"  # kein Konsolenfenster
     path = LOG_DIR / f"sync-{time.strftime('%Y-%m-%d_%H%M%S')}.log"
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
     with open(path, "w", encoding="utf-8") as out:
-        proc = subprocess.Popen([str(exe), str(HERE / "plex2ipod.py")], cwd=HERE, env=env,
+        proc = subprocess.Popen([str(exe), str(HERE / "plex2pod.py")], cwd=HERE, env=env,
                                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if SHOW_TERMINAL:
@@ -250,13 +268,20 @@ def single_instance():
     return f
 
 
-def startup_file() -> Path:
-    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / STARTUP_NAME
+def startup_file(name: str = STARTUP_NAME) -> Path:
+    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / name
 
 
-def unit_file() -> Path:
+def unit_file(name: str = UNIT_NAME) -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "systemd/user" / UNIT_NAME
+    return base / "systemd/user" / name
+
+
+def remove_old_unit():
+    """Dienst unter dem früheren Namen (plex2ipod) stoppen und entfernen, falls vorhanden."""
+    if unit_file(OLD_UNIT_NAME).exists():
+        systemctl("disable", "--now", OLD_UNIT_NAME)
+        unit_file(OLD_UNIT_NAME).unlink(missing_ok=True)
 
 
 def systemctl(*args: str) -> int:
@@ -265,9 +290,10 @@ def systemctl(*args: str) -> int:
 
 def install_linux():
     # Benutzerdienst: startet mit der Anmeldung, läuft in der Sitzung (Benachrichtigungen, udisks)
+    remove_old_unit()
     unit_file().parent.mkdir(parents=True, exist_ok=True)
     unit_file().write_text(f"""[Unit]
-Description=plex2ipod: Sync beim Andocken des iPods
+Description=plex2pod: Sync beim Andocken des iPods
 
 [Service]
 ExecStart="{sys.executable}" "{HERE / 'ipod_watch.py'}"
@@ -288,6 +314,7 @@ WantedBy=default.target
 def uninstall_linux():
     systemctl("disable", "--now", UNIT_NAME)
     unit_file().unlink(missing_ok=True)
+    remove_old_unit()
     systemctl("daemon-reload")
     print("Dienst gestoppt und entfernt.")
 
@@ -296,6 +323,7 @@ def install():
     if not WINDOWS:
         return install_linux()
     # .pyw im Autostart-Ordner wird bei der Anmeldung ohne Fenster von pythonw ausgeführt
+    startup_file(OLD_STARTUP_NAME).unlink(missing_ok=True)
     startup_file().write_text(f"import runpy\nrunpy.run_path({str(HERE / 'ipod_watch.py')!r}, "
                               f"run_name='__main__')\n", encoding="utf-8")
     print(f"Autostart eingerichtet: {startup_file()}")
@@ -304,7 +332,7 @@ def install():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="plex2ipod beim Andocken des iPods starten.")
+    ap = argparse.ArgumentParser(description="plex2pod beim Andocken des iPods starten.")
     ap.add_argument("--install", action="store_true", help="Autostart einrichten und Wächter starten")
     ap.add_argument("--uninstall", action="store_true", help="Autostart entfernen")
     args = ap.parse_args()
@@ -315,6 +343,7 @@ def main():
         return uninstall_linux()
     if args.uninstall:
         startup_file().unlink(missing_ok=True)
+        startup_file(OLD_STARTUP_NAME).unlink(missing_ok=True)
         return print("Autostart entfernt. Ein laufender Wächter endet bei der nächsten Abmeldung.")
 
     lock = single_instance()  # noqa: F841 - muss offen bleiben
@@ -326,12 +355,12 @@ def main():
         if drive and drive != present and in_cooldown and not (failed and not retried):
             # taucht direkt nach dem Auswerfen wieder auf (Dock): nicht gleich nochmal syncen
             log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
-            notify("plex2ipod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
+            notify("plex2pod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
         elif drive and drive != present:
             # nach einem Sync mit Fehlern darf innerhalb der Sperre genau ein Wiederholungs-Sync laufen
             retried = in_cooldown
             log(f"iPod erkannt auf {drive}, Sync startet" + (" (Wiederholung nach Fehlern)" if retried else ""))
-            notify("plex2ipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
+            notify("plex2pod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
@@ -344,7 +373,7 @@ def main():
             if rc == SYNC_BUSY:
                 # ein Sync von Hand läuft noch: nicht auswerfen, sonst bricht er mittendrin ab
                 log("Es läuft schon ein Sync von Hand – iPod bleibt eingehängt")
-                notify("plex2ipod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
+                notify("plex2pod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
                 present = drive
                 time.sleep(POLL)
                 continue
@@ -353,10 +382,10 @@ def main():
             last = time.time()
             if (eject(drive) and gone(drive)) or eject_shell(drive):
                 log("iPod ausgeworfen")
-                notify("plex2ipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
+                notify("plex2pod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
                 log("Auswerfen fehlgeschlagen, Laufwerk noch da – nächster Sync erst nach Ab- und Anstecken")
-                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
+                notify("plex2pod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
                                     "und abstecken.")
         present = drive
         time.sleep(POLL)

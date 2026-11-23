@@ -1,23 +1,23 @@
-# plex2ipod
+# plex2pod
 
 Synchronisiert die Plex-Musikbibliothek (plex.example.com) auf den Rockbox-iPod,
 dazu optional Hörbücher aus Audiobookshelf und Podcasts aus Pocket Casts.
 Metadaten werden nur in Plex gepflegt und beim Sync in die Dateien auf dem iPod geschrieben.
 
-- `plex2ipod.py`: das Skript
+- `plex2pod.py`: das Skript
 - `config.json`: Plex-Adresse, Token, Pfad zum lokalen Musik-Spiegel, ggf. ABS- und Pocket-Casts-Zugang (vertraulich, nicht weitergeben)
-- `/.plex2ipod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts), der Pocket-Casts-Token und der Lesestand der Rockbox-Logs
+- `/.plex2pod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts), der Pocket-Casts-Token und der Lesestand der Rockbox-Logs
 
 ## Benutzung (Terminal in diesem Ordner)
 
 ```
-./plex2ipod.py -n              # Probelauf, zeigt nur an
-./plex2ipod.py                 # alles syncen (Musik, Hörbücher, Podcasts)
-./plex2ipod.py -p "Fav"        # nur bestimmte Plex-Playlists (mehrfach möglich)
-./plex2ipod.py --delete        # Titel löschen, die nicht mehr in Plex sind
-./plex2ipod.py --prune         # Musik unter /Music löschen, die nicht vom Skript stammt
-./plex2ipod.py --retag         # Tags aller Titel neu schreiben
-./plex2ipod.py --only books    # nur Hörbücher (bzw. --only music, --only podcasts)
+./plex2pod.py -n              # Probelauf, zeigt nur an
+./plex2pod.py                 # alles syncen (Musik, Hörbücher, Podcasts)
+./plex2pod.py -p "Fav"        # nur bestimmte Plex-Playlists (mehrfach möglich)
+./plex2pod.py --delete        # Titel löschen, die nicht mehr in Plex sind
+./plex2pod.py --prune         # Musik unter /Music löschen, die nicht vom Skript stammt
+./plex2pod.py --retag         # Tags aller Titel neu schreiben
+./plex2pod.py --only books    # nur Hörbücher (bzw. --only music, --only podcasts)
 ```
 
 Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
@@ -47,10 +47,10 @@ und im Dashboard taucht das nicht auf, und Plex reicht es auch nicht an Last.fm 
 Beides steht unter https://www.last.fm/api/accounts. Danach einmalig mit angeschlossenem iPod:
 
 ```
-./plex2ipod.py --lastfm-login    # Adresse im Browser öffnen, Zugriff erlauben, Enter
+./plex2pod.py --lastfm-login    # Adresse im Browser öffnen, Zugriff erlauben, Enter
 ```
 
-- Der Sitzungsschlüssel liegt danach in `/.plex2ipod.json` auf dem iPod und gilt damit auch unter Windows.
+- Der Sitzungsschlüssel liegt danach in `/.plex2pod.json` auf dem iPod und gilt damit auch unter Windows.
 - Die Hörzeit ist die Uhrzeit der iPod-Uhr. Liegt sie in der Zukunft oder mehr als knapp zwei Wochen zurück (z. B. Uhr nicht gestellt), nimmt Last.fm sie nicht an. Solche Titel werden direkt vor dem Sync-Zeitpunkt eingereiht.
 - Ohne Anmeldung wartet das Log einfach. Nach `--lastfm-login` wird beim nächsten Sync alles nachgereicht.
 
@@ -70,7 +70,7 @@ So funktioniert der Sync:
 - Die Audiodateien werden unverändert kopiert (Originalnamen, keine neuen Tags), in der Reihenfolge aus ABS. In ABS ausgeschlossene Dateien werden übersprungen.
 - Eine Datei wird nur kopiert, wenn sie fehlt oder ihre Größe nicht stimmt. Ein abgebrochener Sync macht also beim nächsten Mal einfach weiter.
 - Das Buchcover liegt als `cover.jpg` im Buchordner, damit Rockbox es anzeigt.
-- Ein Buch aus der Sammlung nehmen → beim nächsten Sync wird es vom iPod gelöscht, leere Autorenordner auch. Gelöscht wird nur, was laut `/.plex2ipod.json` vom Skript stammt.
+- Ein Buch aus der Sammlung nehmen → beim nächsten Sync wird es vom iPod gelöscht, leere Autorenordner auch. Gelöscht wird nur, was laut `/.plex2pod.json` vom Skript stammt.
 - Ändern sich Autor oder Titel in ABS, wandert das Buch in den neuen Ordner, und der alte wird aufgeräumt.
 - Fehlt die Sammlung, werden die Hörbücher übersprungen. Reicht der Platz nicht, auch, und das zählt dann als Fehler.
 
@@ -93,7 +93,7 @@ So funktioniert der Sync:
 - Die Datei kommt direkt vom Podcast-Anbieter. Getaggt wird so: Titel = Episodentitel, Künstler/Album = Podcastname, Datum, Genre „Podcast“, dazu das Podcast-Cover (auch als `cover.jpg` im Ordner).
 - Eine Episode, die nicht mehr in der Quelle ist (gehört oder entfernt), wird beim nächsten Sync vom iPod gelöscht. Auch hier nur, was vom Skript stammt.
 - Pocket Casts hat keine offizielle API. Das Skript nutzt die inoffizielle Web-Player-API, die sich jederzeit ändern kann.
-- Nach dem ersten Login wird der Token in `/.plex2ipod.json` auf dem iPod gespeichert und erst neu geholt, wenn er abläuft.
+- Nach dem ersten Login wird der Token in `/.plex2pod.json` auf dem iPod gespeichert und erst neu geholt, wenn er abläuft.
 
 ### Gehörtes an Pocket Casts zurückmelden (`"mark_played": true`)
 
@@ -118,12 +118,13 @@ git clone https://github.com/Marbit911/plex2ipod.git
 cd plex2ipod
 py -m pip install requests mutagen
 (config.json vom Linux-Rechner hierher kopieren)
-py plex2ipod.py -n             # Probelauf mit angedocktem iPod
+py plex2pod.py -n             # Probelauf mit angedocktem iPod
 py ipod_watch.py --install     # Autostart einrichten und Wächter starten
 ```
 
-- `--install` legt `plex2ipod-watch.pyw` in den Autostart-Ordner (`shell:startup`). Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
+- `--install` legt `plex2pod-watch.pyw` in den Autostart-Ordner (`shell:startup`). Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
 - Logs liegen in `logs\`: `watch.log` (erkannt, fertig, ausgeworfen) und pro Sync eine `sync-<Datum>.log` (die letzten 20).
+- Beim Sync erscheint eine Benachrichtigung und ein Fenster, das den Fortschritt live zeigt. Nach dem Sync schließt Enter das Fenster. Wer kein Fenster will, setzt `SHOW_TERMINAL = False` in `ipod_watch.py`.
 - Gesynct wird einmal pro Andocken. Taucht der iPod innerhalb von 10 Minuten nach einem Sync wieder auf, wird das übersprungen.
 - Lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
 - Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Plex, das geht auch, nur langsamer.
@@ -137,12 +138,12 @@ startet einmal der komplette Sync, danach wird der iPod ausgehängt und abgescha
 ```
 ./ipod_watch.py --install      # Dienst einrichten und starten (ab dann bei jeder Anmeldung)
 ./ipod_watch.py --uninstall    # Dienst stoppen und entfernen
-systemctl --user status plex2ipod-watch.service
+systemctl --user status plex2pod-watch.service
 ```
 
 - Logs, Benachrichtigungen, einmal pro Andocken und die 10-Minuten-Sperre funktionieren wie unter Windows.
 - Der iPod lässt sich nur auswerfen, wenn nichts mehr darauf zugreift. Ein offenes Fenster der Dateiverwaltung oder ein Terminal im iPod-Ordner blockiert das. Dann steht es in `watch.log`, und du wirfst ihn von Hand aus.
-- Nach Änderungen an `ipod_watch.py`: `systemctl --user restart plex2ipod-watch.service`.
+- Nach Änderungen an `ipod_watch.py`: `systemctl --user restart plex2pod-watch.service`.
 
 ## Danach
 
