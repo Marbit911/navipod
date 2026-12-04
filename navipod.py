@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""plex2ipod: Plex-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
+"""navipod: Navidrome-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
 
-Plex ist die einzige Quelle der Wahrheit: Dateien kommen vom Plex-Server
+Navidrome ist die einzige Quelle der Wahrheit: Dateien kommen vom Navidrome-Server
 (oder, falls vorhanden, schneller aus einem lokalen Spiegel desselben Ordners),
-und die Metadaten aus Plex (Titel, Künstler, Album, Nummer, Jahr, Genre, Cover)
+und die Metadaten aus Navidrome (Titel, Künstler, Album, Nummer, Jahr, Genre, Cover)
 werden beim Sync in die Dateien auf dem iPod geschrieben. Die Quelldateien
 werden nie verändert.
 
 Konfiguration: config.json im selben Ordner wie dieses Skript
   {
-    "server_url": "https://plex.example.com",
-    "token": "...",
-    "section": "Musik",                       # optional, Name oder ID
+    "server_url": "https://navidrome.example.com",
+    "user": "...", "password": "...",         # Navidrome-Anmeldung
+    "library": "Music",                        # optional, Name oder ID der Bibliothek
     "ipod_mount": "/media/marius/IPOD VON MA", # optional, sonst automatisch
-    "local_roots": {"/music": ["/home/.../Music", "P:\\..."]},  # optional, Plex-Pfad -> lokal
+    "local_roots": {"/music/Music": ["/home/.../Music", "P:\\..."]},  # optional, Navidrome-Pfad -> lokal
                                                # (ein Pfad oder Liste, der erste vorhandene gilt)
     "audiobookshelf": {                          # optional, Hörbücher
       "server_url": "https://abs.example.com",
@@ -25,20 +25,22 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
       "source": "up_next",                       # optional, oder "starred"
       "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
     },
-    "scrobble": true,                            # optional, Rockbox-playback.log -> Plex (Standard an)
+    "scrobble": true,                            # optional, Rockbox-playback.log -> Navidrome (Standard an)
     "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, playback.log -> Last.fm
   }
 
-Status auf dem iPod: /.plex2ipod.json (welche Datei zu welchem Plex-Track gehört).
+Status auf dem iPod: /.navipod.json (welche Datei zu welchem Navidrome-Titel gehört).
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
+import secrets
 import shutil
 import string
 import sys
@@ -49,16 +51,18 @@ import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import urlparse
 
 import requests
 import mutagen
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import ID3, APIC, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
+from PIL import Image
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
-STATE_NAME = ".plex2ipod.json"
+STATE_NAME = ".navipod.json"
+LEGACY_STATE = ".plex2ipod.json"  # bis Dezember 2026 hieß das Skript plex2ipod und las aus Plex
 SCROBBLE_LOG = ".scrobbler.log"
 MUSIC_DIR = "Music"
 PLAYLIST_DIR = "Playlists"
@@ -91,68 +95,86 @@ def fetch(s: requests.Session, url: str, dst: Path, **params):
             time.sleep(wait)
 
 
-# ── Plex ────────────────────────────────────────────────────────────────
+# ── Navidrome ───────────────────────────────────────────────────────────
 
-class Plex:
-    def __init__(self, url: str, token: str):
-        self.url = url.rstrip("/")
+class Navidrome:
+    """Subsonic-API von Navidrome (mit den OpenSubsonic-Feldern, z. B. displayAlbumArtist)."""
+    PAGE = 500  # mehr liefern search3 und getAlbumList2 nicht auf einmal
+
+    def __init__(self, url: str, user: str, password: str):
+        self.url = url.rstrip("/") + "/rest/"
         self.s = requests.Session()
-        self.s.headers.update({"Accept": "application/json", "X-Plex-Token": token})
+        salt = secrets.token_hex(8)
+        self.auth = {"u": user, "t": hashlib.md5((password + salt).encode("utf-8")).hexdigest(), "s": salt,
+                     "v": "1.16.1", "c": "navipod", "f": "json"}
 
-    def get(self, path: str, **params) -> dict:
-        r = self.s.get(self.url + path, params=params, timeout=60)
+    def get(self, endpoint: str, **params) -> dict:
+        r = self.s.get(self.url + endpoint, params={**self.auth, **params}, timeout=60)
         r.raise_for_status()
-        return r.json()["MediaContainer"]
+        data = r.json()["subsonic-response"]
+        if data["status"] != "ok":
+            err = data.get("error", {})
+            raise requests.RequestException(f"Navidrome: {err.get('message')} (Fehler {err.get('code')})")
+        return data
 
-    def paged(self, path: str, **params) -> list[dict]:
-        out, start, size = [], 0, 500
+    def paged(self, endpoint: str, keys: tuple[str, str], offset: str, **params) -> list[dict]:
+        out = []
         while True:
-            mc = self.get(path, **params, **{"X-Plex-Container-Start": start,
-                                             "X-Plex-Container-Size": size})
-            items = mc.get("Metadata", [])
+            items = self.get(endpoint, **params, **{offset: len(out)}).get(keys[0], {}).get(keys[1], [])
             out += items
-            start += len(items)
-            if not items or start >= mc.get("totalSize", start):
+            if len(items) < self.PAGE:
                 return out
 
-    def section_key(self, wanted) -> str:
-        for d in self.get("/library/sections").get("Directory", []):
-            if d["type"] == "artist" and (wanted is None or str(wanted) in (d["key"], d["title"])):
-                return d["key"]
+    def library(self, wanted) -> str | None:
+        """ID der Bibliothek (Name oder ID aus der config), ohne Angabe alle."""
+        if wanted is None:
+            return None
+        for f in self.get("getMusicFolders").get("musicFolders", {}).get("musicFolder", []):
+            if str(wanted) in (str(f["id"]), f.get("name")):
+                return f["id"]
         sys.exit(f"Keine Musikbibliothek gefunden ({wanted!r}).")
 
-    def download(self, path: str, dst: Path):
-        fetch(self.s, self.url + path, dst)
+    def songs(self, folder) -> list[dict]:
+        # leere Suche: alle Titel
+        return self.paged("search3", ("searchResult3", "song"), "songOffset", query="", songCount=self.PAGE,
+                          artistCount=0, albumCount=0, **({"musicFolderId": folder} if folder else {}))
 
-    def scrobble(self, key: str):
-        """Titel als gespielt melden: Wiedergabezähler +1, „zuletzt gespielt“ = jetzt."""
-        r = self.s.get(self.url + "/:/scrobble", timeout=60,
-                       params={"key": key, "identifier": "com.plexapp.plugins.library"})
-        r.raise_for_status()
+    def albums(self, folder) -> list[dict]:
+        return self.paged("getAlbumList2", ("albumList2", "album"), "offset", type="alphabeticalByName",
+                          size=self.PAGE, **({"musicFolderId": folder} if folder else {}))
 
-    def image(self, path: str) -> bytes | None:
+    def playlists(self) -> dict[str, list[str]]:
+        """Name -> Titel-IDs. Smart-Playlists (.nsp) wertet Navidrome dabei selbst aus."""
+        out = {}
+        for p in self.get("getPlaylists").get("playlists", {}).get("playlist", []):
+            out[p["name"]] = [e["id"] for e in self.get("getPlaylist", id=p["id"])["playlist"].get("entry", [])]
+        return out
+
+    def download(self, song_id: str, dst: Path):
+        fetch(self.s, self.url + "download", dst, **self.auth, id=song_id)
+
+    def scrobble(self, song_id: str, ts: int):
+        """Titel als gespielt melden: Wiedergabezähler +1, „zuletzt gespielt“ = Hörzeit.
+        Ist in Navidrome Last.fm oder ListenBrainz verbunden, geht es von dort auch weiter."""
+        self.get("scrobble", id=song_id, time=ts * 1000, submission="true")
+
+    def image(self, cover_id: str) -> bytes | None:
         try:
-            r = self.s.get(self.url + "/photo/:/transcode",
-                           # format=jpeg: sonst liefert Plex PNG-Cover unverändert, Rockbox liest nur JPEG
-                           params={"url": path, "width": 500, "height": 500, "minSize": 1, "format": "jpeg"},
-                           headers={"Accept": "image/jpeg"}, timeout=60)
+            r = self.s.get(self.url + "getCoverArt", params={**self.auth, "id": cover_id, "size": 500}, timeout=60)
             r.raise_for_status()
-            return r.content
-        except requests.RequestException:
+            return jpeg(r.content)
+        except (requests.RequestException, OSError):
             return None
 
 
-def smart_items(plex: Plex, playlist: dict, section: str) -> list[str]:
-    meta = plex.get(f"/playlists/{playlist['ratingKey']}").get("Metadata", [{}])[0]
-    content = unquote(meta.get("content", "").partition("/directory/")[2])
-    if not content.startswith("/library/sections/"):
-        return []
-    path, _, query = re.sub(r"^/library/sections/\d+", f"/library/sections/{section}", content).partition("?")
-    try:
-        items = plex.get(path, **dict(parse_qsl(query))).get("Metadata", [])
-    except requests.HTTPError:
-        return []
-    return [i["ratingKey"] for i in items]
+def jpeg(data: bytes) -> bytes:
+    """Rockbox liest nur Baseline-JPEG: Navidrome liefert PNG-Cover aber als PNG und
+    Originale teils unverändert (womöglich progressiv, größer als verlangt). Darum immer neu kodieren."""
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img.thumbnail((500, 500))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return out.getvalue()
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────
@@ -184,50 +206,78 @@ def safe(name: str) -> str:
     return name or "_"
 
 
-def target_rel(track: dict, part: dict) -> str:
-    """Pfad auf dem iPod: Music/<Album-Künstler>/<Album>/<NN Titel>.<ext> (aus Plex-Metadaten)."""
-    ext = Path(part["file"]).suffix.lower() or "." + part.get("container", "mp3")
-    disc = track.get("parentIndex") or 1
-    num = track.get("index")
+def album_artist(track: dict) -> str:
+    return track.get("displayAlbumArtist") or track.get("artist", "")
+
+
+def target_rel(track: dict) -> str:
+    """Pfad auf dem iPod: Music/<Album-Künstler>/<Album>/<NN Titel>.<ext> (aus Navidrome-Metadaten)."""
+    ext = "." + (track.get("suffix") or "mp3").lower()
+    disc = track.get("discNumber") or 1
+    num = track.get("track")
     prefix = (f"{disc}-" if disc > 1 else "") + (f"{num:02d} " if num else "")
-    return "/".join([MUSIC_DIR, safe(track.get("grandparentTitle", "Unbekannt")),
-                     safe(track.get("parentTitle", "Unbekannt")),
-                     safe(prefix + track.get("title", "Unbekannt"))[:120] + ext])
+    return "/".join([MUSIC_DIR, safe(album_artist(track) or "Unbekannt"),
+                     safe(track.get("album") or "Unbekannt"),
+                     safe(prefix + (track.get("title") or "Unbekannt"))[:120] + ext])
 
 
-def part_id(key: str) -> str:
-    """/library/parts/<id>/<zeitstempel>/file.ext -> <id>"""
-    return key.split("/")[3]
+def file_id(track: dict) -> str:
+    """Erkennt eine ausgetauschte Quelldatei (z. B. MP3 durch FLAC ersetzt)."""
+    return f"{track.get('size', 0)}.{track.get('suffix', '')}"
 
 
-def local_source(part: dict, roots: dict) -> Path | None:
-    for plex_root, local_roots in roots.items():
-        if part["file"].startswith(plex_root.rstrip("/") + "/"):
+def local_source(track: dict, roots: dict) -> Path | None:
+    # Echte Pfade liefert Navidrome nur mit „Echten Pfad melden“ beim Player navipod, sonst erfundene
+    path = track.get("path", "")
+    for nd_root, local_roots in roots.items():
+        if path.startswith(nd_root.rstrip("/") + "/"):
             # mehrere Kandidaten, damit dieselbe config.json unter Linux und Windows passt
             for local_root in [local_roots] if isinstance(local_roots, str) else local_roots:
-                p = Path(local_root) / part["file"][len(plex_root.rstrip("/")) + 1:]
+                p = Path(local_root) / path[len(nd_root.rstrip("/")) + 1:]
                 if p.is_file():
                     return p
     return None
 
 
-def build_tags(track: dict, album: dict) -> dict:
+def build_tags(track: dict) -> dict:
     # Album-Künstler als Künstler: sonst legt die Rockbox-Datenbank für jede Feature-Schreibweise
     # („X feat. Y“, „X/Y“) einen eigenen Künstler an. Nur Sampler behalten den Titel-Künstler.
-    artist = track.get("grandparentTitle", "")
+    artist = album_artist(track)
     if artist == "Various Artists":
-        artist = track.get("originalTitle") or artist
+        artist = track.get("artist") or artist
     tags = {
         "title": track.get("title", ""),
         "artist": artist,
-        "albumartist": track.get("grandparentTitle", ""),
-        "album": track.get("parentTitle", ""),
-        "tracknumber": str(track.get("index", "")),
-        "discnumber": str(track.get("parentIndex", "")),
-        "date": str(album.get("year") or track.get("parentYear") or ""),
-        "genre": [g["tag"] for g in album.get("Genre", [])],
+        "albumartist": album_artist(track),
+        "album": track.get("album", ""),
+        "tracknumber": str(track.get("track", "")),
+        "discnumber": str(track.get("discNumber", "")),
+        "date": str(track.get("year") or ""),
+        "genre": [g["name"] for g in track.get("genres", [])] or track.get("genre", ""),
     }
     return {k: v for k, v in tags.items() if v}
+
+
+def tag_hash(tags: dict, cover: str | None) -> str:
+    return hashlib.sha1(json.dumps([tags, cover], sort_keys=True).encode()).hexdigest()
+
+
+def adopt_plex(known: dict, all_tracks: dict, covers: dict):
+    """Umstieg von plex2ipod: Titel, die schon am selben Pfad liegen, auf die Navidrome-ID umschreiben,
+    statt sie neu zu kopieren. Plex-Einträge erkennt man am Schlüssel "part"."""
+    plex = {v["path"].casefold(): k for k, v in known.items() if "part" in v}
+    if not plex:
+        return
+    adopted = 0
+    for key, t in all_tracks.items():
+        old = plex.pop(target_rel(t).casefold(), None)
+        if old and key not in known:
+            # alter Pfad: so steht er auf dem iPod und im playback.log (FAT: Schreibweise kann abweichen)
+            known[key] = {"path": known.pop(old)["path"], "file": file_id(t),
+                          "tags": tag_hash(build_tags(t), covers.get(t.get("albumId")))}
+            adopted += 1
+    print(f"Umstieg von Plex: {adopted} Titel übernommen"
+          + (f", {len(plex)} ohne Gegenstück in Navidrome (mit --delete löschen)." if plex else "."))
 
 
 def write_tags(path: Path, tags: dict, cover: bytes | None, ext: str):
@@ -236,7 +286,7 @@ def write_tags(path: Path, tags: dict, cover: bytes | None, ext: str):
         raise ValueError("unbekanntes Format")
     if f.tags is None:
         f.add_tags()
-    f.delete()  # alte Tags weg, Plex gilt
+    f.delete()  # alte Tags weg, Navidrome gilt
     for k, v in tags.items():
         try:
             f[k] = v if isinstance(v, list) else [v]
@@ -307,7 +357,7 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-# ── Scrobbeln (Rockbox-playback.log -> Plex und Last.fm) ────────────────
+# ── Scrobbeln (Rockbox-playback.log -> Navidrome und Last.fm) ───────────
 
 class LastFM:
     """Last.fm-API 2.0. Der Sitzungsschlüssel läuft nicht ab und liegt im State auf dem iPod."""
@@ -447,10 +497,10 @@ def play_times(plays: list[list[str]], now: int) -> list[int]:
     return out[::-1]
 
 
-def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all_tracks: dict,
+def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, all_tracks: dict,
                    save_state, dry: bool) -> list[str]:
-    """Auf dem iPod gehörte Titel (Rockbox-Wiedergabelog und .scrobbler.log von Rockwheel) in Plex
-    als gespielt melden und, wenn eingerichtet, an Last.fm senden. Was je Ziel schon gemeldet wurde,
+    """Auf dem iPod gehörte Titel (Rockbox-Wiedergabelog und .scrobbler.log von Rockwheel) in
+    Navidrome als gespielt melden und, wenn eingerichtet, an Last.fm senden. Was je Ziel schon gemeldet wurde,
     steht im State, so wird nichts doppelt gemeldet, auch wenn Rockbox oder das Last.fm-Plugin die
     Logs umbenennt. Steht eine Wiedergabe in beiden Logs, zählt die aus dem playback.log."""
     if lf_cfg and not (lf_cfg.get("api_key") and lf_cfg.get("api_secret")):
@@ -460,22 +510,25 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
     srows = read_scrobbles(ipod)
     cache = state.setdefault("scrobble", {})
     if "done" not in cache:
-        # Umstieg vom .scrobbler.log (Lesestand "offset" für Plex, "lastfm" für Last.fm):
+        # Umstieg vom .scrobbler.log (Lesestand "offset" für den Server, "lastfm" für Last.fm):
         # was daraus schon gemeldet wurde, gilt als erledigt. Die alten Einträge bleiben stehen.
         old = (ipod / SCROBBLE_LOG).read_bytes() if (ipod / SCROBBLE_LOG).is_file() else b""
         cache["done"] = {}
-        for t, k in (("plex", "offset"), ("lastfm", "lastfm")):
+        for t, k in (("navidrome", "offset"), ("lastfm", "lastfm")):
             fields = (line.split("\t") for line in old[:cache.get(k, 0)].decode("utf-8", "replace").splitlines())
             until = max((int(f[6]) for f in fields if len(f) >= 7 and f[6].isdigit()), default=0)
             cache["done"][t] = [r[0] for r in rows if r[1] <= until]
     done = cache["done"]
+    if "plex" in done:
+        # Umstieg von Plex: was Plex schon bekommen hat, nicht nochmal an Navidrome melden
+        done["navidrome"] = done.pop("plex")
     if not cache.get("scrobbler_log"):
         # Umstieg auf Rockwheel, das wieder ins .scrobbler.log schreibt: was dort bis zum
         # alten Lesestand steht, ist schon gemeldet
-        for t, k in (("plex", "offset"), ("lastfm", "lastfm")):
+        for t, k in (("navidrome", "offset"), ("lastfm", "lastfm")):
             done.setdefault(t, []).extend(i for i, end, _ in srows if end <= cache.get(k, 0))
         cache["scrobbler_log"] = True
-    targets = ["plex"] + (["lastfm"] if lf_cfg else [])
+    targets = ["navidrome"] + (["lastfm"] if lf_cfg else [])
     seen = {t: set(done.setdefault(t, [])) for t in targets}
     # nach einem vollständigen Lauf: alles erledigt, Verschwundenes vergessen
     everything = [r[0] for r in rows] + [r[0] for r in srows]
@@ -483,15 +536,15 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         print("Wiedergabelog: nichts Neues.")
         return []
 
-    # Zuordnung über den Pfad: der State weiß, welche Datei zu welchem Plex-Titel gehört.
+    # Zuordnung über den Pfad: der State weiß, welche Datei zu welchem Navidrome-Titel gehört.
     # Die Felder sind die des Audioscrobbler-Logs: Künstler, Album, Titel, Nummer, Länge, Wertung, Start.
     def fields(t: dict, length: int, start: int) -> list[str]:
-        return [t.get("originalTitle") or t.get("grandparentTitle", ""), t.get("parentTitle", ""),
-                t.get("title", ""), str(t.get("index", "")), str(length), "L", str(start)]
+        return [t.get("artist", ""), t.get("album", ""), t.get("title", ""), str(t.get("track", "")),
+                str(length), "L", str(start)]
 
     by_path = {unicodedata.normalize("NFC", v["path"]): k for k, v in state["tracks"].items()}
-    plays, unknown = [], []  # plays: (Kennung, Felder, Plex-Key)
-    starts = {}  # Plex-Key -> Startzeiten aus dem playback.log, gegen Doppelte aus dem .scrobbler.log
+    plays, unknown = [], []  # plays: (Kennung, Felder, Titel-ID)
+    starts = {}  # Titel-ID -> Startzeiten aus dem playback.log, gegen Doppelte aus dem .scrobbler.log
     for ident, ts, elapsed, length, rel in rows:
         key = by_path.get(rel)
         starts.setdefault(key, []).append(ts - elapsed // 1000)
@@ -501,17 +554,16 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
             else:
                 unknown.append(rel[len(MUSIC_DIR) + 1:])
 
-    # .scrobbler.log hat keine Pfade: über die Tags zuordnen, die beim Sync aus Plex geschrieben wurden.
+    # .scrobbler.log hat keine Pfade: über die Tags zuordnen, die beim Sync geschrieben wurden.
     # Titel, die auf dem iPod liegen, zuerst eintragen: sie gewinnen bei Dubletten.
     exact, loose = {}, {}
     for key in sorted(all_tracks, key=lambda k: k not in state["tracks"]):
         t = all_tracks[key]
-        title, album = norm(t.get("title", "")), norm(t.get("parentTitle", ""))
-        for artist in {norm(t.get("originalTitle") or t.get("grandparentTitle", "")),
-                       norm(t.get("grandparentTitle", ""))}:
+        title, album = norm(t.get("title", "")), norm(t.get("album", ""))
+        for artist in {norm(t.get("artist", "")), norm(album_artist(t))}:
             exact.setdefault((artist, album, title), key)
             loose.setdefault((artist, title), key)
-    # Podcasts und Hörbücher stehen auch im Log, sind aber keine Musik aus Plex
+    # Podcasts und Hörbücher stehen auch im Log, sind aber keine Musik aus Navidrome
     other = ({norm(v.get("album", "")) for v in state["podcasts"].values()}
              | {norm(v.get("title", "")) for v in state["books"].values()})
     for ident, _, f in srows:
@@ -531,19 +583,20 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         print(f"gehört: {f[0]} – {f[2]}")
     errors = []
 
-    # Plex: Wiedergabezähler
-    todo = [p for p in plays if p[0] not in seen["plex"]]
+    # Navidrome: Wiedergabezähler und Verlauf, mit Hörzeit
+    todo = [p for p in plays if p[0] not in seen["navidrome"]]
+    times = play_times([f for _, f, _ in todo], int(time.time()))
     try:
-        for ident, _, key in todo:
+        for (ident, _, key), ts in zip(todo, times):
             if not dry:
-                plex.scrobble(key)
-            done["plex"].append(ident)
-        done["plex"] = everything
-        print(f"Wiedergabelog: {len(todo)} gehörte Titel an Plex gemeldet.")
+                nd.scrobble(key, ts)
+            done["navidrome"].append(ident)
+        done["navidrome"] = everything
+        print(f"Wiedergabelog: {len(todo)} gehörte Titel an Navidrome gemeldet.")
     except requests.RequestException as e:
         # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
-        print(f"Scrobbeln an Plex abgebrochen: {e}", file=sys.stderr)
-        errors.append(f"Scrobbeln (Plex): {e}")
+        print(f"Scrobbeln an Navidrome abgebrochen: {e}", file=sys.stderr)
+        errors.append(f"Scrobbeln (Navidrome): {e}")
     save_state()
 
     # Last.fm: mit Hörzeit
@@ -553,7 +606,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         todo = [p for p in plays if p[0] not in seen["lastfm"]]
         times = play_times([f for _, f, _ in todo], int(time.time()))
         if not lf_cache.get("session"):
-            print("Last.fm ist noch nicht freigegeben – einmal ./plex2ipod.py --lastfm-login ausführen. "
+            print("Last.fm ist noch nicht freigegeben – einmal ./navipod.py --lastfm-login ausführen. "
                   f"{len(todo)} Titel warten.", file=sys.stderr)
             errors.append("Last.fm: nicht angemeldet (--lastfm-login)")
         else:
@@ -568,7 +621,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
                 print(f"Wiedergabelog: {len(todo)} gehörte Titel an Last.fm gesendet"
                       + (f", {accepted} angenommen." if not dry else "."))
             except PermissionError as e:
-                print(f"{e} – bitte ./plex2ipod.py --lastfm-login ausführen.", file=sys.stderr)
+                print(f"{e} – bitte ./navipod.py --lastfm-login ausführen.", file=sys.stderr)
                 errors.append(str(e))
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"Scrobbeln an Last.fm abgebrochen: {e}", file=sys.stderr)
@@ -576,7 +629,7 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
         save_state()
 
     if unknown:
-        print(f"   {len(unknown)} gehörte Titel nicht mehr auf dem iPod oder nicht aus Plex:")
+        print(f"   {len(unknown)} gehörte Titel nicht mehr auf dem iPod oder nicht aus Navidrome:")
     for u in dict.fromkeys(unknown):
         print(f"   ? {u}")
     return errors
@@ -603,10 +656,10 @@ def single_run():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Plex-Musik auf den iPod (Rockbox) synchronisieren.")
+    ap = argparse.ArgumentParser(description="Navidrome-Musik auf den iPod (Rockbox) synchronisieren.")
     ap.add_argument("-n", "--dry-run", action="store_true", help="nur anzeigen, nichts ändern")
     ap.add_argument("-p", "--playlist", action="append", metavar="NAME",
-                    help="nur diese Plex-Playlist(s) syncen statt der ganzen Bibliothek")
+                    help="nur diese Navidrome-Playlist(s) syncen statt der ganzen Bibliothek")
     ap.add_argument("--delete", action="store_true",
                     help="vom Skript kopierte Titel löschen, die nicht mehr in der Auswahl sind")
     ap.add_argument("--prune", action="store_true",
@@ -614,7 +667,7 @@ def main():
                          "(z. B. alte, doppelte Kopien)")
     ap.add_argument("--retag", action="store_true", help="Tags aller Titel neu schreiben")
     ap.add_argument("--only", choices=["music", "books", "podcasts"],
-                    help="nur Musik (Plex), Hörbücher (Audiobookshelf) oder Podcasts (Pocket Casts) syncen")
+                    help="nur Musik (Navidrome), Hörbücher (Audiobookshelf) oder Podcasts (Pocket Casts) syncen")
     ap.add_argument("--lastfm-login", action="store_true",
                     help="einmalig: Zugriff auf dein Last.fm-Konto im Browser freigeben")
     args = ap.parse_args()
@@ -628,7 +681,10 @@ def main():
     print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
 
     state_path = ipod / STATE_NAME
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    if not state_path.exists() and (ipod / LEGACY_STATE).exists() and not dry:
+        os.replace(ipod / LEGACY_STATE, state_path)
+    src = state_path if state_path.exists() else ipod / LEGACY_STATE
+    state = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
     state.setdefault("tracks", {})
     state.setdefault("books", {})
     state.setdefault("podcasts", {})
@@ -673,28 +729,23 @@ def main():
 
 
 def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str]:
-    plex = Plex(cfg["server_url"], cfg["token"])
+    nd = Navidrome(cfg["server_url"], cfg["user"], cfg["password"])
     roots = cfg.get("local_roots", {})
     dry = args.dry_run
     known = state["tracks"]
-    print("\n── Musik (Plex) ──")
+    print("\n── Musik (Navidrome) ──")
 
-    # Auswahl aus Plex holen
-    section = plex.section_key(cfg.get("section"))
-    all_tracks = {t["ratingKey"]: t for t in plex.paged(f"/library/sections/{section}/all", type=10)}
-    albums = {a["ratingKey"]: a for a in plex.paged(f"/library/sections/{section}/all", type=9)}
-    playlists = [p for p in plex.get("/playlists", playlistType="audio").get("Metadata", [])]
-    pl_items = {}
-    for p in playlists:
-        try:
-            pl_items[p["title"]] = [i["ratingKey"] for i in plex.paged(f"/playlists/{p['ratingKey']}/items")]
-        except requests.HTTPError:
-            # Smart-Playlists, die noch auf eine gelöschte Bibliothek zeigen, liefern 500:
-            # Filter selbst gegen die aktuelle Bibliothek auswerten.
-            pl_items[p["title"]] = smart_items(plex, p, section)
+    # Auswahl aus Navidrome holen
+    folder = nd.library(cfg.get("library"))
+    all_tracks = {t["id"]: t for t in nd.songs(folder)}
+    # Cover pro Album: die Cover-ID der Titel zeigt auf die Datei und hieße einen Abruf pro Titel
+    album_covers = {a["id"]: a.get("coverArt") for a in nd.albums(folder)}
+    pl_items = nd.playlists()
+    adopt_plex(known, all_tracks, album_covers)
+    save_state()
 
-    # Rückweg zuerst: was auf dem iPod gehört wurde, in Plex als gespielt melden
-    errors = scrobble_plays(plex, cfg.get("lastfm"), ipod, state, all_tracks, save_state, dry) if cfg.get("scrobble", True) else []
+    # Rückweg zuerst: was auf dem iPod gehört wurde, in Navidrome als gespielt melden
+    errors = scrobble_plays(nd, cfg.get("lastfm"), ipod, state, all_tracks, save_state, dry) if cfg.get("scrobble", True) else []
 
     if args.playlist:
         missing = [n for n in args.playlist if n not in pl_items]
@@ -707,32 +758,28 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
 
     # Plan
     plan, retag = [], []
-    for key in sorted(wanted, key=lambda k: target_rel(all_tracks[k], all_tracks[k]["Media"][0]["Part"][0])):
+    for key in sorted(wanted, key=lambda k: target_rel(all_tracks[k])):
         t = all_tracks[key]
-        part = t["Media"][0]["Part"][0]
-        album = albums.get(t.get("parentRatingKey"), {})
-        rel = target_rel(t, part)
-        tags = build_tags(t, album)
-        tag_hash = hashlib.sha1(json.dumps([tags, album.get("thumb") or t.get("parentThumb")],
-                                           sort_keys=True).encode()).hexdigest()
+        rel = target_rel(t)
+        tags = build_tags(t)
+        th = tag_hash(tags, album_covers.get(t.get("albumId")))
         prev = known.get(key)
         dst = ipod / rel
-        # Part-Key enthält einen Zeitstempel, der sich bei jedem Plex-Scan ändert: nur die ID vergleichen
         # 0 Byte: Rest einer Dateisystemreparatur (fsck kürzt kaputte Dateien so)
-        if not dst.exists() or dst.stat().st_size == 0 or not prev or part_id(prev["part"]) != part_id(part["key"]) or prev["path"] != rel:
-            plan.append((key, t, part, rel, tags, tag_hash))
-        elif args.retag or prev.get("tags") != tag_hash:
-            retag.append((key, t, part, rel, tags, tag_hash))
+        if not dst.exists() or dst.stat().st_size == 0 or not prev or prev.get("file") != file_id(t) or prev["path"] != rel:
+            plan.append((key, t, rel, tags, th))
+        elif args.retag or prev.get("tags") != th:
+            retag.append((key, t, rel, tags, th))
 
     stale = [k for k in known if k not in wanted] if args.delete else []
     # Umbenannte Titel: alte Datei gehört weg, sobald die neue liegt
-    moved = [known[k]["path"] for k, _, _, rel, *_ in plan if k in known and known[k]["path"] != rel]
+    moved = [known[k]["path"] for k, _, rel, *_ in plan if k in known and known[k]["path"] != rel]
 
-    new_bytes = sum(p[2].get("size", 0) for p in plan)
+    new_bytes = sum(p[1].get("size", 0) for p in plan)
     # Auch geänderte Tags gehen als ganze Datei auf den iPod (siehe unten)
-    total = new_bytes + sum(p[2].get("size", 0) for p in retag)
+    total = new_bytes + sum(p[1].get("size", 0) for p in retag)
     free = shutil.disk_usage(ipod).free
-    print(f"Plex: {len(all_tracks)} Titel, Auswahl: {len(wanted)}")
+    print(f"Navidrome: {len(all_tracks)} Titel, Auswahl: {len(wanted)}")
     print(f"Zu kopieren: {len(plan)} ({human(new_bytes)}), nur Tags: {len(retag)}, "
           f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
     if new_bytes > free:
@@ -741,24 +788,24 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     covers: dict[str, bytes | None] = {}
 
     def cover_for(t: dict) -> bytes | None:
-        thumb = albums.get(t.get("parentRatingKey"), {}).get("thumb") or t.get("parentThumb")
-        if not thumb:
+        cover_id = album_covers.get(t.get("albumId")) or t.get("coverArt")
+        if not cover_id:
             return None
-        if thumb not in covers:
-            covers[thumb] = plex.image(thumb)
-        return covers[thumb]
+        if cover_id not in covers:
+            covers[cover_id] = nd.image(cover_id)
+        return covers[cover_id]
 
-    def prepare(stage: str, t: dict, part: dict, rel: str, tags: dict) -> tuple[Path, bytes | None]:
+    def prepare(stage: str, t: dict, rel: str, tags: dict) -> tuple[Path, bytes | None]:
         """Titel lokal holen und taggen (läuft parallel), damit der iPod nur noch einmal am Stück schreibt."""
         fd, name = tempfile.mkstemp(suffix=Path(rel).suffix, dir=stage)
         os.close(fd)
         tmp = Path(name)
         try:
-            src = local_source(part, roots)
+            src = local_source(t, roots)
             if src:
                 shutil.copyfile(src, tmp)
             else:
-                plex.download(part["key"], tmp)
+                nd.download(t["id"], tmp)
             cover = cover_for(t)
             write_tags(tmp, tags, cover, tmp.suffix.lower())
             return tmp, cover
@@ -768,7 +815,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
 
     done_bytes, t0 = 0, time.time()
     # Pool zuletzt schließen, damit laufende Vorbereitungen fertig sind, bevor stage gelöscht wird
-    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
+    with tempfile.TemporaryDirectory(prefix="navipod-") as stage, ThreadPoolExecutor(PREFETCH) as pool:
         # Geänderte Tags laufen wie neue Titel: lokal taggen, als ganze Datei ersetzen. Direkt auf dem
         # iPod umschreiben verschiebt Dateiinhalte an Ort und Stelle; bricht USB dabei ab, ist die
         # Datei samt FAT-Kette kaputt.
@@ -776,10 +823,10 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
 
         def refill():
             while len(pending) < PREFETCH and (item := next(upcoming, None)):
-                _, t, part, rel, tags, _ = item
-                pending.append(pool.submit(prepare, stage, t, part, rel, tags))
+                _, t, rel, tags, _ = item
+                pending.append(pool.submit(prepare, stage, t, rel, tags))
 
-        for i, (key, t, part, rel, tags, tag_hash) in enumerate(plan + retag, 1):
+        for i, (key, t, rel, tags, th) in enumerate(plan + retag, 1):
             dst = ipod / rel
             is_copy = i <= len(plan)
             label = f"[{i}/{len(plan) + len(retag)}] {'kopiere' if is_copy else 'Tags  '} {rel[len(MUSIC_DIR) + 1:]}"
@@ -794,10 +841,10 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
                     atomic_copy(lambda tmp: shutil.copyfile(local, tmp), dst)
                 finally:
                     local.unlink(missing_ok=True)
-                done_bytes += part.get("size", 0)
+                done_bytes += t.get("size", 0)
                 if cover and not (dst.parent / "cover.jpg").exists():
                     (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
-                known[key] = {"path": rel, "part": part["key"], "tags": tag_hash}
+                known[key] = {"path": rel, "file": file_id(t), "tags": th}
                 if i % 10 == 0:
                     save_state()
                     rate = done_bytes / max(time.time() - t0, 1)
@@ -822,7 +869,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     gone = moved + [known.pop(key)["path"] for key in stale]
     paths = {k: v["path"] for k, v in known.items()}
     if dry:  # nichts kopiert, also mit den geplanten Pfaden rechnen
-        paths |= {key: rel for key, _, _, rel, *_ in plan}
+        paths |= {key: rel for key, _, rel, *_ in plan}
     used = in_use(ipod, paths.values())
     for rel in gone:
         if not used(rel):
@@ -841,18 +888,16 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     if not dry:
         (ipod / PLAYLIST_DIR).mkdir(exist_ok=True)
     for title, keys in pl_items.items():
-        paths = [known[k]["path"] for k in keys if k in known]
-        if not paths:
+        keys = [k for k in keys if k in known and k in all_tracks]
+        if not keys:
             continue
-        print(f"Playlist: {title} ({len(paths)} Titel)")
+        print(f"Playlist: {title} ({len(keys)} Titel)")
         if not dry:
             lines = ["#EXTM3U"]
             for k in keys:
-                if k in known:
-                    t = all_tracks[k]
-                    lines.append(f"#EXTINF:{t.get('duration', 0) // 1000},"
-                                 f"{t.get('originalTitle') or t.get('grandparentTitle', '')} - {t.get('title', '')}")
-                    lines.append("/" + known[k]["path"])
+                t = all_tracks[k]
+                lines.append(f"#EXTINF:{t.get('duration', 0)},{t.get('artist', '')} - {t.get('title', '')}")
+                lines.append("/" + known[k]["path"])
             (ipod / PLAYLIST_DIR / f"{safe(title)}.m3u8").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if plan and not dry:
@@ -1133,7 +1178,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                 pass
 
     covers: dict[str, bytes | None] = {}
-    with tempfile.TemporaryDirectory(prefix="plex2ipod-") as stage:
+    with tempfile.TemporaryDirectory(prefix="navipod-") as stage:
         for i, (uuid, e, rel, tags, size) in enumerate(todo, 1):
             print(f"[{i}/{len(todo)}] lade {rel[len(PODCAST_DIR) + 1:]}" + (f" ({human(size)})" if size else ""),
                   flush=True)

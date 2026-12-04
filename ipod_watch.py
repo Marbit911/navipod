@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ipod_watch: plex2ipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
+"""ipod_watch: navipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
 
 Läuft unsichtbar im Hintergrund (Windows: pythonw im Autostart, Linux: systemd-Benutzerdienst),
 prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync (und
@@ -32,10 +32,11 @@ POLL = 5          # Sekunden zwischen zwei Laufwerksprüfungen
 SETTLE = 5        # Sekunden warten nach dem Erkennen, bis das Laufwerk bereit ist
 KEEP_LOGS = 20    # so viele Sync-Logs bleiben liegen
 COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nicht wieder synct
-STARTUP_NAME = "plex2ipod-watch.pyw"
-UNIT_NAME = "plex2ipod-watch.service"
+STARTUP_NAME = "navipod-watch.pyw"
+UNIT_NAME = "navipod-watch.service"
+LEGACY_NAME = "plex2ipod-watch"  # so hieß der Wächter, als das Skript noch plex2ipod hieß
 WINDOWS = os.name == "nt"
-SYNC_BUSY = 75  # Exit-Code von plex2ipod.py, wenn schon ein Sync läuft
+SYNC_BUSY = 75  # Exit-Code von navipod.py, wenn schon ein Sync läuft
 SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
 
 
@@ -52,7 +53,7 @@ def notify(title: str, msg: str):
     Fehler werden nur geloggt."""
     if not WINDOWS:
         try:
-            subprocess.run(["notify-send", "-a", "plex2ipod", "-i", "multimedia-player", title, msg],
+            subprocess.run(["notify-send", "-a", "navipod", "-i", "multimedia-player", title, msg],
                            capture_output=True, timeout=30, check=True)
         except (OSError, subprocess.SubprocessError) as e:
             log(f"Benachrichtigung fehlgeschlagen: {e}")
@@ -107,9 +108,9 @@ def show_log(path: Path, pid: int):
     else:
         sh = ('tail -n +1 -f --pid="$P2I_PID" "$P2I_LOG"; echo; '
               'read -rp "Sync beendet – Enter schließt das Fenster. "')
-        cmds = [["gnome-terminal", "--title=plex2ipod", "--", "bash", "-c", sh],
+        cmds = [["gnome-terminal", "--title=navipod", "--", "bash", "-c", sh],
                 ["x-terminal-emulator", "-e", "bash", "-c", sh],
-                ["xterm", "-T", "plex2ipod", "-e", "bash", "-c", sh]]
+                ["xterm", "-T", "navipod", "-e", "bash", "-c", sh]]
         flags = 0
     env = dict(os.environ, P2I_LOG=str(path), P2I_PID=str(pid))
     for cmd in cmds:
@@ -124,14 +125,14 @@ def show_log(path: Path, pid: int):
 
 
 def run_sync() -> int:
-    """plex2ipod komplett laufen lassen, Ausgabe ins Sync-Log."""
+    """navipod komplett laufen lassen, Ausgabe ins Sync-Log."""
     exe = Path(sys.executable)
     if exe.name.lower() == "python.exe" and (exe.parent / "pythonw.exe").exists():
         exe = exe.parent / "pythonw.exe"  # kein Konsolenfenster
     path = LOG_DIR / f"sync-{time.strftime('%Y-%m-%d_%H%M%S')}.log"
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
     with open(path, "w", encoding="utf-8") as out:
-        proc = subprocess.Popen([str(exe), str(HERE / "plex2ipod.py")], cwd=HERE, env=env,
+        proc = subprocess.Popen([str(exe), str(HERE / "navipod.py")], cwd=HERE, env=env,
                                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if SHOW_TERMINAL:
@@ -250,24 +251,35 @@ def single_instance():
     return f
 
 
-def startup_file() -> Path:
-    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / STARTUP_NAME
+def startup_file(name: str = STARTUP_NAME) -> Path:
+    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup" / name
 
 
-def unit_file() -> Path:
+def unit_file(name: str = UNIT_NAME) -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "systemd/user" / UNIT_NAME
+    return base / "systemd/user" / name
 
 
 def systemctl(*args: str) -> int:
     return subprocess.call(["systemctl", "--user", *args])
 
 
+def remove_legacy():
+    """Den alten plex2ipod-Wächter abschalten, sonst syncen zwei Wächter gleichzeitig."""
+    if WINDOWS:
+        startup_file(LEGACY_NAME + ".pyw").unlink(missing_ok=True)
+    elif unit_file(LEGACY_NAME + ".service").exists():
+        systemctl("disable", "--now", LEGACY_NAME + ".service")
+        unit_file(LEGACY_NAME + ".service").unlink()
+        systemctl("daemon-reload")
+        print("Alten Dienst plex2ipod-watch entfernt.")
+
+
 def install_linux():
     # Benutzerdienst: startet mit der Anmeldung, läuft in der Sitzung (Benachrichtigungen, udisks)
     unit_file().parent.mkdir(parents=True, exist_ok=True)
     unit_file().write_text(f"""[Unit]
-Description=plex2ipod: Sync beim Andocken des iPods
+Description=navipod: Sync beim Andocken des iPods
 
 [Service]
 ExecStart="{sys.executable}" "{HERE / 'ipod_watch.py'}"
@@ -293,6 +305,7 @@ def uninstall_linux():
 
 
 def install():
+    remove_legacy()
     if not WINDOWS:
         return install_linux()
     # .pyw im Autostart-Ordner wird bei der Anmeldung ohne Fenster von pythonw ausgeführt
@@ -304,7 +317,7 @@ def install():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="plex2ipod beim Andocken des iPods starten.")
+    ap = argparse.ArgumentParser(description="navipod beim Andocken des iPods starten.")
     ap.add_argument("--install", action="store_true", help="Autostart einrichten und Wächter starten")
     ap.add_argument("--uninstall", action="store_true", help="Autostart entfernen")
     args = ap.parse_args()
@@ -326,12 +339,12 @@ def main():
         if drive and drive != present and in_cooldown and not (failed and not retried):
             # taucht direkt nach dem Auswerfen wieder auf (Dock): nicht gleich nochmal syncen
             log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
-            notify("plex2ipod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
+            notify("navipod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
         elif drive and drive != present:
             # nach einem Sync mit Fehlern darf innerhalb der Sperre genau ein Wiederholungs-Sync laufen
             retried = in_cooldown
             log(f"iPod erkannt auf {drive}, Sync startet" + (" (Wiederholung nach Fehlern)" if retried else ""))
-            notify("plex2ipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
+            notify("navipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
@@ -344,7 +357,7 @@ def main():
             if rc == SYNC_BUSY:
                 # ein Sync von Hand läuft noch: nicht auswerfen, sonst bricht er mittendrin ab
                 log("Es läuft schon ein Sync von Hand – iPod bleibt eingehängt")
-                notify("plex2ipod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
+                notify("navipod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
                 present = drive
                 time.sleep(POLL)
                 continue
@@ -353,10 +366,10 @@ def main():
             last = time.time()
             if (eject(drive) and gone(drive)) or eject_shell(drive):
                 log("iPod ausgeworfen")
-                notify("plex2ipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
+                notify("navipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
                 log("Auswerfen fehlgeschlagen, Laufwerk noch da – nächster Sync erst nach Ab- und Anstecken")
-                notify("plex2ipod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
+                notify("navipod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
                                     "und abstecken.")
         present = drive
         time.sleep(POLL)
