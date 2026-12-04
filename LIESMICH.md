@@ -28,8 +28,10 @@ Rockbox schreibt jede Wiedergabe nach `/.rockbox/playback.log` (in den Wiedergab
 Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel weiter.
 Das Last.fm-Plugin von Rockbox und sein `/.scrobbler.log` braucht es dafür nicht (seit Rockbox 4.0 schreibt das Plugin nur noch auf Knopfdruck).
 
-- Gemeldet wird, was mindestens zur Hälfte gespielt wurde und länger als 30 Sekunden ist. Übersprungene Titel zählen nicht.
-- Zugeordnet wird über den Dateipfad: das Skript weiß, welche Datei zu welchem Plex-Titel gehört.
+**Rockwheel** schreibt kein `playback.log`, sondern bei eingeschaltetem Last.fm-Log jede Wiedergabe direkt ins `/.scrobbler.log`. Das Skript liest beide Logs; steht eine Wiedergabe in beiden, zählt sie nur einmal.
+
+- Gemeldet wird, was mindestens zur Hälfte gespielt wurde und länger als 30 Sekunden ist. Übersprungene Titel zählen nicht. Im `.scrobbler.log` entscheidet die Wertung (`L` gehört, `S` übersprungen).
+- Zugeordnet wird über den Dateipfad: das Skript weiß, welche Datei zu welchem Plex-Titel gehört. Das `.scrobbler.log` hat keine Pfade, dort über Künstler, Album und Titel.
 - Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Gehörte Dateien, die nicht mehr auf dem iPod liegen oder nicht aus Plex stammen, werden einmal aufgelistet und nicht gemeldet.
 - Was schon gemeldet wurde, steht im State, getrennt für Plex und Last.fm. So wird nichts doppelt gemeldet, auch wenn du im Plugin doch einmal exportierst. Die Logs selbst bleiben unverändert.
 - Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde.

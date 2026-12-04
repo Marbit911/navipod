@@ -280,6 +280,25 @@ def atomic_copy(fill, dst: Path):
         tmp.unlink(missing_ok=True)
 
 
+def in_use(ipod: Path, paths):
+    """Prüfer, ob ein Pfad zu einer noch gebrauchten Datei gehört. FAT unterscheidet keine Groß-/
+    Kleinschreibung: Nach „OutRun“ → „Outrun“ meint der alte Name die frisch kopierte Datei."""
+    by_fold: dict[str, list[str]] = {}
+    for p in paths:
+        by_fold.setdefault(p.casefold(), []).append(p)
+
+    def check(rel: str) -> bool:
+        for p in by_fold.get(rel.casefold(), []):
+            try:
+                if p == rel or (ipod / p).samefile(ipod / rel):
+                    return True
+            except OSError:
+                pass
+        return False
+
+    return check
+
+
 def human(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024:
@@ -390,6 +409,27 @@ def read_plays(ipod: Path) -> list[tuple[str, int, int, int, str]]:
     return sorted(rows, key=lambda r: r[1])
 
 
+def norm(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).casefold().strip()
+
+
+def read_scrobbles(ipod: Path) -> list[tuple[str, int, list[str]]]:
+    """Gehörte Titel (Wertung L) aus dem Audioscrobbler-Log /.scrobbler.log als (Kennung, Ende der
+    Zeile in Byte, Felder). Rockwheel schreibt jede Wiedergabe dorthin statt ins playback.log.
+    Felder: Künstler, Album, Titel, Nummer, Länge, Wertung (L = gehört, S = übersprungen), Zeit, MBID."""
+    log = ipod / SCROBBLE_LOG
+    data = log.read_bytes() if log.is_file() else b""
+    out, pos = [], 0
+    # nur vollständige Zeilen verarbeiten, eine halbe wird beim nächsten Mal gelesen
+    while (end := data.find(b"\n", pos) + 1) > 0:
+        line = data[pos:end].decode("utf-8", "replace").rstrip("\r\n")
+        f = line.split("\t")
+        if not line.startswith("#") and len(f) >= 7 and f[5] == "L":
+            out.append(("s" + hashlib.sha1(line.encode("utf-8")).hexdigest()[:11], end, f))
+        pos = end
+    return out
+
+
 def play_times(plays: list[list[str]], now: int) -> list[int]:
     """Startzeiten für Last.fm. Rockbox schreibt die Ortszeit der iPod-Uhr, als wäre sie UTC.
     Last.fm lehnt Zeiten ab, die in der Zukunft oder mehr als zwei Wochen zurück liegen
@@ -409,13 +449,15 @@ def play_times(plays: list[list[str]], now: int) -> list[int]:
 
 def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all_tracks: dict,
                    save_state, dry: bool) -> list[str]:
-    """Auf dem iPod gehörte Titel (Rockbox-Wiedergabelog) in Plex als gespielt melden und,
-    wenn eingerichtet, an Last.fm senden. Was je Ziel schon gemeldet wurde, steht im State,
-    so wird nichts doppelt gemeldet, auch wenn Rockbox oder das Last.fm-Plugin die Logs umbenennt."""
+    """Auf dem iPod gehörte Titel (Rockbox-Wiedergabelog und .scrobbler.log von Rockwheel) in Plex
+    als gespielt melden und, wenn eingerichtet, an Last.fm senden. Was je Ziel schon gemeldet wurde,
+    steht im State, so wird nichts doppelt gemeldet, auch wenn Rockbox oder das Last.fm-Plugin die
+    Logs umbenennt. Steht eine Wiedergabe in beiden Logs, zählt die aus dem playback.log."""
     if lf_cfg and not (lf_cfg.get("api_key") and lf_cfg.get("api_secret")):
         print('Last.fm übersprungen: in config.json fehlt "api_key" oder "api_secret".', file=sys.stderr)
         lf_cfg = None
     rows = read_plays(ipod)
+    srows = read_scrobbles(ipod)
     cache = state.setdefault("scrobble", {})
     if "done" not in cache:
         # Umstieg vom .scrobbler.log (Lesestand "offset" für Plex, "lastfm" für Last.fm):
@@ -427,29 +469,66 @@ def scrobble_plays(plex: Plex, lf_cfg: dict | None, ipod: Path, state: dict, all
             until = max((int(f[6]) for f in fields if len(f) >= 7 and f[6].isdigit()), default=0)
             cache["done"][t] = [r[0] for r in rows if r[1] <= until]
     done = cache["done"]
+    if not cache.get("scrobbler_log"):
+        # Umstieg auf Rockwheel, das wieder ins .scrobbler.log schreibt: was dort bis zum
+        # alten Lesestand steht, ist schon gemeldet
+        for t, k in (("plex", "offset"), ("lastfm", "lastfm")):
+            done.setdefault(t, []).extend(i for i, end, _ in srows if end <= cache.get(k, 0))
+        cache["scrobbler_log"] = True
     targets = ["plex"] + (["lastfm"] if lf_cfg else [])
     seen = {t: set(done.setdefault(t, [])) for t in targets}
-    new = [r for r in rows if any(r[0] not in seen[t] for t in targets)]
-    if not new:
+    # nach einem vollständigen Lauf: alles erledigt, Verschwundenes vergessen
+    everything = [r[0] for r in rows] + [r[0] for r in srows]
+    if all(i in seen[t] for i in everything for t in targets):
         print("Wiedergabelog: nichts Neues.")
         return []
 
     # Zuordnung über den Pfad: der State weiß, welche Datei zu welchem Plex-Titel gehört.
     # Die Felder sind die des Audioscrobbler-Logs: Künstler, Album, Titel, Nummer, Länge, Wertung, Start.
+    def fields(t: dict, length: int, start: int) -> list[str]:
+        return [t.get("originalTitle") or t.get("grandparentTitle", ""), t.get("parentTitle", ""),
+                t.get("title", ""), str(t.get("index", "")), str(length), "L", str(start)]
+
     by_path = {unicodedata.normalize("NFC", v["path"]): k for k, v in state["tracks"].items()}
     plays, unknown = [], []  # plays: (Kennung, Felder, Plex-Key)
-    for ident, ts, elapsed, length, rel in new:
+    starts = {}  # Plex-Key -> Startzeiten aus dem playback.log, gegen Doppelte aus dem .scrobbler.log
+    for ident, ts, elapsed, length, rel in rows:
         key = by_path.get(rel)
-        if key in all_tracks:
-            t = all_tracks[key]
-            plays.append((ident, [t.get("originalTitle") or t.get("grandparentTitle", ""), t.get("parentTitle", ""),
-                                  t.get("title", ""), str(t.get("index", "")), str(length // 1000), "L",
-                                  str(ts - elapsed // 1000)], key))
-        else:
-            unknown.append(rel[len(MUSIC_DIR) + 1:])
+        starts.setdefault(key, []).append(ts - elapsed // 1000)
+        if any(ident not in seen[t] for t in targets):
+            if key in all_tracks:
+                plays.append((ident, fields(all_tracks[key], length // 1000, ts - elapsed // 1000), key))
+            else:
+                unknown.append(rel[len(MUSIC_DIR) + 1:])
+
+    # .scrobbler.log hat keine Pfade: über die Tags zuordnen, die beim Sync aus Plex geschrieben wurden.
+    # Titel, die auf dem iPod liegen, zuerst eintragen: sie gewinnen bei Dubletten.
+    exact, loose = {}, {}
+    for key in sorted(all_tracks, key=lambda k: k not in state["tracks"]):
+        t = all_tracks[key]
+        title, album = norm(t.get("title", "")), norm(t.get("parentTitle", ""))
+        for artist in {norm(t.get("originalTitle") or t.get("grandparentTitle", "")),
+                       norm(t.get("grandparentTitle", ""))}:
+            exact.setdefault((artist, album, title), key)
+            loose.setdefault((artist, title), key)
+    # Podcasts und Hörbücher stehen auch im Log, sind aber keine Musik aus Plex
+    other = ({norm(v.get("album", "")) for v in state["podcasts"].values()}
+             | {norm(v.get("title", "")) for v in state["books"].values()})
+    for ident, _, f in srows:
+        if all(ident in seen[t] for t in targets):
+            continue
+        artist, album, title = (norm(x) for x in f[:3])
+        key = exact.get((artist, album, title)) or loose.get((artist, title))
+        start = int(f[6]) if f[6].isdigit() else 0
+        if key and any(abs(s - start) <= 60 for s in starts.get(key, [])):
+            continue  # schon über das playback.log erfasst
+        if key:
+            plays.append((ident, fields(all_tracks[key], int(f[4]) if f[4].isdigit() else 0, start), key))
+        elif album not in other and f[0] != "<Untagged>":
+            unknown.append(f"{f[0]} – {f[2]}")
+    plays.sort(key=lambda p: int(p[1][6]))
     for _, f, _ in plays:
         print(f"gehört: {f[0]} – {f[2]}")
-    everything = [r[0] for r in rows]  # nach einem vollständigen Lauf: alles erledigt, Verschwundenes vergessen
     errors = []
 
     # Plex: Wiedergabezähler
@@ -639,7 +718,8 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
         prev = known.get(key)
         dst = ipod / rel
         # Part-Key enthält einen Zeitstempel, der sich bei jedem Plex-Scan ändert: nur die ID vergleichen
-        if not dst.exists() or not prev or part_id(prev["part"]) != part_id(part["key"]) or prev["path"] != rel:
+        # 0 Byte: Rest einer Dateisystemreparatur (fsck kürzt kaputte Dateien so)
+        if not dst.exists() or dst.stat().st_size == 0 or not prev or part_id(prev["part"]) != part_id(part["key"]) or prev["path"] != rel:
             plan.append((key, t, part, rel, tags, tag_hash))
         elif args.retag or prev.get("tags") != tag_hash:
             retag.append((key, t, part, rel, tags, tag_hash))
@@ -739,16 +819,19 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
                 except OSError:
                     pass
 
-    for rel in moved:
-        remove(rel)
-    for key in stale:
-        remove(known.pop(key)["path"])
+    gone = moved + [known.pop(key)["path"] for key in stale]
+    paths = {k: v["path"] for k, v in known.items()}
+    if dry:  # nichts kopiert, also mit den geplanten Pfaden rechnen
+        paths |= {key: rel for key, _, _, rel, *_ in plan}
+    used = in_use(ipod, paths.values())
+    for rel in gone:
+        if not used(rel):
+            remove(rel)
 
     if args.prune:
-        managed = {v["path"] for v in known.values()}
         extra = [p for p in (ipod / MUSIC_DIR).rglob("*")
                  if p.is_file() and p.suffix.lower() in AUDIO_EXT
-                 and p.relative_to(ipod).as_posix() not in managed]
+                 and not used(p.relative_to(ipod).as_posix())]
         print(f"Prune: {len(extra)} fremde Audiodateien unter /{MUSIC_DIR}")
         for p in extra:
             remove(p.relative_to(ipod).as_posix())
@@ -850,6 +933,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
             except OSError:
                 pass
 
+    used = in_use(ipod, [rel for _, _, files in books.values() for _, rel, _ in files])
     if not dry:
         for bid, (title, folder, files) in books.items():
             # Cover für Rockbox; Dateien, die nicht mehr zum Buch gehören, entfernen
@@ -863,7 +947,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
             prev = known.get(bid, {})
             rels = [rel for _, rel, _ in files]
             for rel in prev.get("files", []):
-                if rel not in rels:
+                if not used(rel):
                     remove(rel)
             if prev.get("dir") and prev["dir"] != folder:
                 prune_dirs(prev["dir"])
@@ -871,7 +955,8 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
     for bid in stale:
         entry = known.pop(bid)
         for rel in entry["files"]:
-            remove(rel)
+            if not used(rel):
+                remove(rel)
         if not dry:
             prune_dirs(entry["dir"])
     save_state()
@@ -1070,7 +1155,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                     (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
                 old = known.get(uuid, {}).get("path")
                 known[uuid] = {"path": rel, "podcast": e["podcast"], "album": tags.get("album", "")}
-                if old and old != rel:
+                if old and not in_use(ipod, [v["path"] for v in known.values()])(old):
                     remove(old)
                 save_state()
             except (OSError, requests.RequestException) as err:
@@ -1079,8 +1164,10 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
             finally:
                 tmp.unlink(missing_ok=True)
 
+    used = in_use(ipod, [v["path"] for uuid, v in known.items() if uuid not in stale])
     for uuid in stale:
-        remove(known[uuid]["path"])
+        if not used(known[uuid]["path"]):
+            remove(known[uuid]["path"])
         if not dry:
             del known[uuid]
     save_state()
