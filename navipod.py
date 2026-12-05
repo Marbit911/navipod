@@ -810,6 +810,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
         sys.exit("Nicht genug Platz auf dem iPod.")
 
     covers: dict[str, bytes | None] = {}
+    covered: set[Path] = set()  # Ordner, deren cover.jpg in diesem Lauf schon geschrieben ist
 
     def cover_for(t: dict) -> bytes | None:
         cover_id = album_covers.get(t.get("albumId")) or t.get("coverArt")
@@ -866,8 +867,10 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
                 finally:
                     local.unlink(missing_ok=True)
                 done_bytes += t.get("size", 0)
-                if cover and not (dst.parent / "cover.jpg").exists():
-                    (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
+                # Rockbox liest Ordner-Cover; einmal pro Lauf neu schreiben, das Cover kann sich geändert haben
+                if cover and dst.parent not in covered:
+                    (dst.parent / "cover.jpg").write_bytes(cover)
+                    covered.add(dst.parent)
                 known[key] = {"path": rel, "file": file_id(t), "tags": th}
                 if i % 10 == 0:
                     save_state()
