@@ -62,7 +62,7 @@ from PIL import Image
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 STATE_NAME = ".navipod.json"
-LEGACY_STATE = ".plex2ipod.json"  # bis Dezember 2026 hieß das Skript plex2ipod und las aus Plex
+LEGACY_STATES = (".plex2pod.json", ".plex2ipod.json")  # frühere Namen, als das Skript aus Plex las
 SCROBBLE_LOG = ".scrobbler.log"
 MUSIC_DIR = "Music"
 PLAYLIST_DIR = "Playlists"
@@ -263,7 +263,7 @@ def tag_hash(tags: dict, cover: str | None) -> str:
 
 
 def adopt_plex(known: dict, all_tracks: dict, covers: dict):
-    """Umstieg von plex2ipod: Titel, die schon am selben Pfad liegen, auf die Navidrome-ID umschreiben,
+    """Umstieg von plex2ipod/plex2pod: Titel, die schon am selben Pfad liegen, auf die Navidrome-ID umschreiben,
     statt sie neu zu kopieren. Plex-Einträge erkennt man am Schlüssel "part"."""
     plex = {v["path"].casefold(): k for k, v in known.items() if "part" in v}
     if not plex:
@@ -700,9 +700,14 @@ def main():
     print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
 
     state_path = ipod / STATE_NAME
-    if not state_path.exists() and (ipod / LEGACY_STATE).exists() and not dry:
-        os.replace(ipod / LEGACY_STATE, state_path)
-    src = state_path if state_path.exists() else ipod / LEGACY_STATE
+    # der neueste vorhandene State gilt, ältere Namen werden ersetzt
+    src = next((p for p in [state_path] + [ipod / n for n in LEGACY_STATES] if p.exists()), state_path)
+    if src != state_path and not dry:
+        os.replace(src, state_path)
+        src = state_path
+    for name in LEGACY_STATES:
+        if not dry and (ipod / name).exists():
+            (ipod / name).unlink()
     state = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
     state.setdefault("tracks", {})
     state.setdefault("books", {})

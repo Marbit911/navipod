@@ -26,7 +26,7 @@ In `config.json`:
 
 ### Umstieg von plex2ipod
 
-Beim ersten Lauf wird `/.plex2ipod.json` auf dem iPod in `/.navipod.json` umbenannt. Titel, die schon am selben Pfad liegen, werden der Navidrome-ID zugeordnet und nicht neu kopiert. Ihre Tags bleiben die aus Plex, bis sich in Navidrome etwas ändert. Wer sie sofort angleichen will: einmal `--retag` (kopiert dann aber jede Datei neu). Titel ohne Gegenstück in Navidrome bleiben liegen, bis du einmal mit `--delete` syncst. Was schon an Plex gemeldet war, wird nicht nochmal an Navidrome gemeldet.
+Beim ersten Lauf wird `/.plex2ipod.json` (bzw. `/.plex2pod.json`) auf dem iPod in `/.navipod.json` umbenannt. Titel, die schon am selben Pfad liegen, werden der Navidrome-ID zugeordnet und nicht neu kopiert. Ihre Tags bleiben die aus Plex, bis sich in Navidrome etwas ändert. Wer sie sofort angleichen will: einmal `--retag` (kopiert dann aber jede Datei neu). Titel ohne Gegenstück in Navidrome bleiben liegen, bis du einmal mit `--delete` syncst. Was schon an Plex gemeldet war, wird nicht nochmal an Navidrome gemeldet.
 
 ## Benutzung (Terminal in diesem Ordner)
 
@@ -157,8 +157,9 @@ py navipod.py -n               # Probelauf mit angedocktem iPod
 py ipod_watch.py --install     # Autostart einrichten und Wächter starten
 ```
 
-- `--install` legt `navipod-watch.pyw` in den Autostart-Ordner (`shell:startup`) und entfernt ein altes `plex2ipod-watch.pyw`. Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
+- `--install` legt `navipod-watch.pyw` in den Autostart-Ordner (`shell:startup`) und entfernt ein altes `plex2ipod-watch.pyw` bzw. `plex2pod-watch.pyw`. Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
 - Logs liegen in `logs\`: `watch.log` (erkannt, fertig, ausgeworfen) und pro Sync eine `sync-<Datum>.log` (die letzten 20).
+- Beim Sync erscheint eine Benachrichtigung und ein Fenster, das den Fortschritt live zeigt. Nach dem Sync schließt Enter das Fenster. Wer kein Fenster will, setzt `SHOW_TERMINAL = False` in `ipod_watch.py`.
 - Gesynct wird einmal pro Andocken. Taucht der iPod innerhalb von 10 Minuten nach einem Sync wieder auf, wird das übersprungen.
 - Lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
 - Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Navidrome, das geht auch, nur langsamer.
@@ -177,7 +178,7 @@ systemctl --user status navipod-watch.service
 
 - Logs, Benachrichtigungen, einmal pro Andocken und die 10-Minuten-Sperre funktionieren wie unter Windows.
 - Der iPod lässt sich nur auswerfen, wenn nichts mehr darauf zugreift. Ein offenes Fenster der Dateiverwaltung oder ein Terminal im iPod-Ordner blockiert das. Dann steht es in `watch.log`, und du wirfst ihn von Hand aus.
-- `--install` entfernt einen alten `plex2ipod-watch.service`.
+- `--install` entfernt einen alten `plex2ipod-watch.service` bzw. `plex2pod-watch.service`.
 - Nach Änderungen an `ipod_watch.py`: `systemctl --user restart navipod-watch.service`.
 
 ## Danach

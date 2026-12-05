@@ -34,7 +34,7 @@ KEEP_LOGS = 20    # so viele Sync-Logs bleiben liegen
 COOLDOWN = 600    # Sekunden nach einem Sync, in denen ein erneutes Erkennen nicht wieder synct
 STARTUP_NAME = "navipod-watch.pyw"
 UNIT_NAME = "navipod-watch.service"
-LEGACY_NAME = "plex2ipod-watch"  # so hieß der Wächter, als das Skript noch plex2ipod hieß
+LEGACY_NAMES = ("plex2ipod-watch", "plex2pod-watch")  # frühere Namen des Wächters
 WINDOWS = os.name == "nt"
 SYNC_BUSY = 75  # Exit-Code von navipod.py, wenn schon ein Sync läuft
 SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
@@ -99,11 +99,26 @@ def find_drive() -> str | None:
 
 
 def show_log(path: Path, pid: int):
-    """Terminalfenster öffnen, das das Sync-Log live mitliest (Linux: bis der Sync endet).
+    """Terminalfenster öffnen, das das Sync-Log live mitliest, bis der Sync endet.
     Der Sync selbst läuft unabhängig davon; schließt man das Fenster, geht nichts verloren."""
     if WINDOWS:
-        ps = "Get-Content -LiteralPath $env:P2I_LOG -Encoding UTF8 -Wait"
-        cmds = [["powershell", "-NoProfile", "-NoExit", "-Command", ps]]
+        # wie tail -f --pid: lesen, bis der Sync-Prozess beendet und das Log leer gelesen ist
+        ps = r"""
+$Host.UI.RawUI.WindowTitle = 'navipod'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$p = Get-Process -Id $env:P2I_PID -ErrorAction SilentlyContinue
+$fs = [IO.File]::Open($env:P2I_LOG, 'Open', 'Read', 'ReadWrite')
+$r = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+while ($true) {
+    $done = (-not $p) -or $p.HasExited
+    $s = $r.ReadToEnd()
+    if ($s) { [Console]::Write($s) } elseif ($done) { break } else { Start-Sleep -Milliseconds 300 }
+}
+$r.Close()
+Write-Host ''
+Read-Host 'Sync beendet – Enter schließt das Fenster' > $null
+"""
+        cmds = [["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]]
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     else:
         sh = ('tail -n +1 -f --pid="$P2I_PID" "$P2I_LOG"; echo; '
@@ -113,11 +128,12 @@ def show_log(path: Path, pid: int):
                 ["xterm", "-T", "navipod", "-e", "bash", "-c", sh]]
         flags = 0
     env = dict(os.environ, P2I_LOG=str(path), P2I_PID=str(pid))
+    # Windows: Ein-/Ausgabe gehören der neuen Konsole, sonst sieht man nichts und Read-Host endet sofort
+    io = None if WINDOWS else subprocess.DEVNULL
     for cmd in cmds:
         try:
-            subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=not WINDOWS,
-                             creationflags=flags)
+            subprocess.Popen(cmd, env=env, stdin=io, stdout=io, stderr=io,
+                             start_new_session=not WINDOWS, creationflags=flags)
             return
         except OSError:
             continue
@@ -265,14 +281,15 @@ def systemctl(*args: str) -> int:
 
 
 def remove_legacy():
-    """Den alten plex2ipod-Wächter abschalten, sonst syncen zwei Wächter gleichzeitig."""
-    if WINDOWS:
-        startup_file(LEGACY_NAME + ".pyw").unlink(missing_ok=True)
-    elif unit_file(LEGACY_NAME + ".service").exists():
-        systemctl("disable", "--now", LEGACY_NAME + ".service")
-        unit_file(LEGACY_NAME + ".service").unlink()
-        systemctl("daemon-reload")
-        print("Alten Dienst plex2ipod-watch entfernt.")
+    """Wächter unter früherem Namen abschalten, sonst syncen zwei Wächter gleichzeitig."""
+    for name in LEGACY_NAMES:
+        if WINDOWS:
+            startup_file(name + ".pyw").unlink(missing_ok=True)
+        elif unit_file(name + ".service").exists():
+            systemctl("disable", "--now", name + ".service")
+            unit_file(name + ".service").unlink()
+            systemctl("daemon-reload")
+            print(f"Alten Dienst {name} entfernt.")
 
 
 def install_linux():
@@ -324,6 +341,8 @@ def main():
     LOG_DIR.mkdir(exist_ok=True)
     if args.install:
         return install()
+    if args.uninstall:
+        remove_legacy()
     if args.uninstall and not WINDOWS:
         return uninstall_linux()
     if args.uninstall:
