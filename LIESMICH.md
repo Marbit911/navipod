@@ -128,6 +128,18 @@ auf dem iPod, bis du den Stern entfernst.
 
 Dafür muss das Log in Rockbox eingeschaltet sein: Einstellungen → Wiedergabe → Protokollierung (Logging) → An.
 
+## Im Auto (Dock-Anschluss, z. B. Audi MMI)
+
+Über den Dock-Anschluss fragt das Autoradio RockWheel nach Interpreten, Alben, Hörbüchern und Podcasts.
+RockWheel beantwortet davon nur die Playlists richtig (wie Rockbox, `apps/iap/iap-lingo4.c`): Interpreten und
+Alben zeigen nur die laufende Wiedergabeliste, Hörbücher und Podcasts sind leer. Darum legt das Skript zusätzlich an:
+
+- pro Hörbuch eine Playlist `Hörbuch - <Titel>` mit allen Dateien in der Reihenfolge aus ABS
+- eine Playlist `Podcasts` mit allen Episoden auf dem iPod, in der Reihenfolge von Up Next
+
+Fällt ein Buch aus der Sammlung, verschwindet seine Playlist beim nächsten Sync. Gelöscht werden nur
+Playlists, die das Skript selbst geschrieben hat (stehen im State).
+
 ## Windows: automatisch beim Andocken
 
 `ipod_watch.py` läuft unsichtbar im Hintergrund. Sobald der iPod (z. B. im Dock) als Laufwerk
