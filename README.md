@@ -143,8 +143,9 @@ Playlists, die das Skript selbst geschrieben hat (stehen im State).
 ## Windows: automatisch beim Andocken
 
 `ipod_watch.py` läuft unsichtbar im Hintergrund. Sobald der iPod (z. B. im Dock) als Laufwerk
-erscheint, startet er einmal den kompletten Sync (Musik, Hörbücher, Podcasts) und wirft den iPod danach aus.
-So verlässt Rockbox den USB-Modus, und der iPod lädt nur noch und ist spielbereit.
+erscheint, startet er einmal den kompletten Sync (Musik, Hörbücher, Podcasts). Danach wirfst du den iPod
+von Hand aus. Mit `AUTO_EJECT = True` in `ipod_watch.py` wirft der Wächter ihn selbst aus; dann verlässt
+Rockbox den USB-Modus, und der iPod lädt nur noch und ist spielbereit.
 
 Einrichten (einmalig, Eingabeaufforderung im Projektordner):
 
@@ -161,14 +162,14 @@ py ipod_watch.py --install     # Autostart einrichten und Wächter starten
 - Logs liegen in `logs\`: `watch.log` (erkannt, fertig, ausgeworfen) und pro Sync eine `sync-<Datum>.log` (die letzten 20).
 - Beim Sync erscheint eine Benachrichtigung und ein Fenster, das den Fortschritt live zeigt. Nach dem Sync schließt Enter das Fenster. Wer kein Fenster will, setzt `SHOW_TERMINAL = False` in `ipod_watch.py`.
 - Gesynct wird einmal pro Andocken. Taucht der iPod innerhalb von 10 Minuten nach einem Sync wieder auf, wird das übersprungen.
-- Lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
+- Ist `AUTO_EJECT` an und lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
 - Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Navidrome, das geht auch, nur langsamer.
 - Der State liegt auf dem iPod, Linux und Windows können sich also abwechseln.
 
 ## Linux (Ubuntu): automatisch beim Andocken
 
 Derselbe Wächter läuft unter Linux als systemd-Benutzerdienst. Sobald der Desktop den iPod einhängt,
-startet einmal der komplette Sync, danach wird der iPod ausgehängt und abgeschaltet.
+startet einmal der komplette Sync. Mit `AUTO_EJECT = True` wird der iPod danach ausgehängt und abgeschaltet.
 
 ```
 ./ipod_watch.py --install      # Dienst einrichten und starten (ab dann bei jeder Anmeldung)

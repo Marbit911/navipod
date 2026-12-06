@@ -38,6 +38,7 @@ LEGACY_NAMES = ("plex2ipod-watch", "plex2pod-watch")  # frühere Namen des Wäch
 WINDOWS = os.name == "nt"
 SYNC_BUSY = 75  # Exit-Code von navipod.py, wenn schon ein Sync läuft
 SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
+AUTO_EJECT = False    # iPod nach dem Sync automatisch auswerfen
 
 
 def log(msg: str):
@@ -383,7 +384,9 @@ def main():
             if rc is not None:
                 log(result if rc == 0 else result + ", siehe Sync-Log")
             last = time.time()
-            if (eject(drive) and gone(drive)) or eject_shell(drive):
+            if not AUTO_EJECT:
+                notify("navipod", f"{result}. Bitte iPod von Hand auswerfen.")
+            elif (eject(drive) and gone(drive)) or eject_shell(drive):
                 log("iPod ausgeworfen")
                 notify("navipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
             else:
