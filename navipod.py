@@ -62,6 +62,7 @@ from PIL import Image
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 STATE_NAME = ".navipod.json"
+BACKUP_NAME = ".navipod.bak.json"  # Stand nach dem letzten vollständigen Lauf
 LEGACY_STATES = (".plex2pod.json", ".plex2ipod.json")  # frühere Namen, als das Skript aus Plex las
 SCROBBLE_LOG = ".scrobbler.log"
 MUSIC_DIR = "Music"
@@ -708,7 +709,20 @@ def main():
     for name in LEGACY_STATES:
         if not dry and (ipod / name).exists():
             (ipod / name).unlink()
-    state = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
+    def load(p: Path) -> dict | None:
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    state = load(src) if src.exists() else {}
+    if state is None:
+        # z. B. Strom weg, während RockWheel schrieb: fsck kürzt die Datei dann oder sie ist unlesbar
+        state = load(ipod / BACKUP_NAME)
+        if state is None:
+            sys.exit(f"Der State {src.name} auf dem iPod ist unlesbar, und es gibt keine Sicherung. "
+                     "Dateisystem prüfen (fsck.fat), dann den State löschen: der nächste Sync kopiert alles neu.")
+        print(f"Der State {src.name} ist unlesbar – nehme die Sicherung vom letzten Lauf.", file=sys.stderr)
     state.setdefault("tracks", {})
     state.setdefault("books", {})
     state.setdefault("podcasts", {})
@@ -746,6 +760,8 @@ def main():
         elif args.only == "podcasts":
             sys.exit("Kein \"pocketcasts\"-Abschnitt in config.json.")
 
+    if not dry and state_path.exists():
+        shutil.copyfile(state_path, ipod / BACKUP_NAME)
     print(f"\nFertig. {len(errors)} Fehler." if errors else "\nFertig.")
     for e in errors:
         print("  " + e, file=sys.stderr)
