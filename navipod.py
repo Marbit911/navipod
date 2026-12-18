@@ -356,23 +356,15 @@ def in_use(ipod: Path, paths):
     return check
 
 
-def write_playlists(ipod: Path, lists: dict[str, list[str]], owned: list[str], dry: bool):
-    """Playlists (Name -> Pfade) nach /Playlists schreiben. Fürs Auto: über den Dock-Anschluss
-    zeigt RockWheel nur Playlists, Hörbücher und Podcasts meldet es als leer.
-    owned: die Dateinamen vom letzten Mal (im State), nur die werden wieder gelöscht."""
-    folder = ipod / PLAYLIST_DIR
-    files = {safe(name)[:120] + ".m3u8": rels for name, rels in lists.items() if rels}
-    for name, rels in files.items():
-        print(f"Playlist: {name[:-5]} ({len(rels)} files)")
+def remove_car_playlists(ipod: Path, state: dict, dry: bool):
+    """Playlists pro Hörbuch und für Podcasts, die frühere Versionen fürs Auto geschrieben haben, löschen.
+    RockWheel zeigt Hörbücher und Podcasts über den Dock-Anschluss inzwischen selbst richtig an."""
+    for name in [n for names in state.get("playlists", {}).values() for n in names]:
+        print(f"deleting {PLAYLIST_DIR}/{name}")
         if not dry:
-            folder.mkdir(exist_ok=True)
-            (folder / name).write_text("#EXTM3U\n" + "".join(f"/{r}\n" for r in rels), encoding="utf-8")
-    for name in owned:
-        if name not in files:
-            print(f"deleting {PLAYLIST_DIR}/{name}")
-            if not dry:
-                (folder / name).unlink(missing_ok=True)
-    owned[:] = list(files)
+            (ipod / PLAYLIST_DIR / name).unlink(missing_ok=True)
+    if not dry:
+        state.pop("playlists", None)
 
 
 def human(n: float) -> str:
@@ -799,6 +791,9 @@ def main():
         save_state()
         return print(f"Logged in as {lf.cache['user']}. From now on every sync scrobbles.")
 
+    remove_car_playlists(ipod, state, dry)
+    save_state()
+
     errors = []
     if args.only in (None, "music"):
         errors += sync_music(args, cfg, ipod, state, save_state)
@@ -1184,10 +1179,6 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
                 remove(rel)
         if not dry:
             prune_dirs(entry["dir"])
-    # pro Buch eine Playlist, damit man es im Auto gezielt starten kann
-    write_playlists(ipod, {f"Audiobook - {title}": [rel for _, rel, _ in files if dry or (ipod / rel).is_file()]
-                           for title, _, files in books.values()},
-                    state.setdefault("playlists", {}).setdefault("books", []), dry)
     save_state()
     return errors
 
@@ -1442,10 +1433,6 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
             remove(known[uuid]["path"])
         if not dry:
             del known[uuid]
-    # alle Episoden in der Reihenfolge der Quelle, nur was auch auf dem iPod liegt
-    write_playlists(ipod, {"Podcasts": [w[1] for uuid, w in wanted.items()
-                                        if dry or (uuid in known and (ipod / w[1]).is_file())]},
-                    state.setdefault("playlists", {}).setdefault("podcasts", []), dry)
     save_state()
     if todo and not dry:
         print("Tip: on the iPod, Settings → General Settings → Database → Update Now.")

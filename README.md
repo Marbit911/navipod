@@ -150,18 +150,6 @@ The script reads RockWheel's database (see audiobooks) and, if present, Rockbox'
 - What has been reported is stored in the state, so nothing is processed twice.
 - Pocket Casts' listening statistics cannot be filled through the API.
 
-## In the car (dock connector, e.g. Audi MMI)
-
-Through the dock connector, the car stereo asks RockWheel for artists, albums, audiobooks and podcasts.
-RockWheel only answers the playlists correctly (like Rockbox, `apps/iap/iap-lingo4.c`): artists and
-albums only show the current playlist, audiobooks and podcasts are empty. That is why the script also creates:
-
-- one playlist `Audiobook - <title>` per audiobook, with all files in the order from ABS
-- one playlist `Podcasts` with all episodes on the iPod, in Up Next order
-
-If a book is removed from the collection, its playlist disappears on the next sync. Only playlists the
-script wrote itself (listed in the state) are deleted.
-
 ## Windows: automatically when docking
 
 `ipod_watch.py` runs invisibly in the background. As soon as the iPod (e.g. in its dock) shows up as a drive,
