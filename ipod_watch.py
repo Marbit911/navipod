@@ -37,6 +37,7 @@ UNIT_NAME = "navipod-watch.service"
 LEGACY_NAMES = ("plex2ipod-watch", "plex2pod-watch")  # frühere Namen des Wächters
 WINDOWS = os.name == "nt"
 SYNC_BUSY = 75  # Exit-Code von navipod.py, wenn schon ein Sync läuft
+SYNC_READONLY = 74  # Exit-Code von navipod.py, wenn das Dateisystem des iPods nur lesbar ist
 SHOW_TERMINAL = True  # beim Sync ein Terminal öffnen, das das Sync-Log live anzeigt
 AUTO_EJECT = False    # iPod nach dem Sync automatisch auswerfen
 
@@ -368,8 +369,11 @@ def main():
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
-                result = "Sync fertig" if rc == 0 else f"Sync mit Fehlern beendet (Code {rc})"
-                failed = rc not in (0, SYNC_BUSY)
+                result = ("Sync fertig" if rc == 0 else
+                          "Dateisystem des iPods ist beschädigt und nur lesbar – bitte fsck ausführen"
+                          if rc == SYNC_READONLY else f"Sync mit Fehlern beendet (Code {rc})")
+                # ein kaputtes Dateisystem repariert auch ein zweiter Lauf nicht
+                failed = rc not in (0, SYNC_BUSY, SYNC_READONLY)
             except OSError as e:
                 rc, result = None, "Sync konnte nicht starten"
                 log(f"{result}: {e}")

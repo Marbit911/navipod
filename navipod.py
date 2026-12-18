@@ -35,6 +35,7 @@ Status auf dem iPod: /.navipod.json (welche Datei zu welchem Navidrome-Titel geh
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -74,6 +75,7 @@ PREFETCH = 3  # so viele Titel werden lokal vorbereitet, während der iPod schre
 RETRIES = 3   # so oft wird ein abgebrochener Download erneut versucht
 LOCK_PATH = Path(__file__).resolve().parent / "logs" / "sync.lock"
 SYNC_BUSY = 75  # Exit-Code, wenn schon ein Sync läuft; ipod_watch.py wirft den iPod dann nicht aus
+SYNC_READONLY = 74  # Exit-Code, wenn das Dateisystem des iPods nur lesbar ist; ipod_watch.py wiederholt dann nicht
 
 
 def fetch(s: requests.Session, url: str, dst: Path, **params):
@@ -657,6 +659,12 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
 
 # ── Sync ────────────────────────────────────────────────────────────────
 
+def readonly(e: Exception) -> bool:
+    """Findet der Kernel einen Fehler im FAT, setzt er das Dateisystem auf nur lesbar.
+    Dann scheitert jede weitere Datei: nicht als Einzelfehler sammeln, sondern abbrechen."""
+    return isinstance(e, OSError) and e.errno == errno.EROFS
+
+
 def single_run():
     """Nur ein Sync gleichzeitig (Wächter oder von Hand): zwei Läufe überschreiben sich
     gegenseitig die .part-Dateien und den State. Die Sperre hält, solange der Prozess läuft."""
@@ -893,6 +901,8 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
                     rate = done_bytes / max(time.time() - t0, 1)
                     print(f"   … {human(done_bytes)} von {human(total)} ({human(rate)}/s)", flush=True)
             except (OSError, requests.RequestException, mutagen.MutagenError, ValueError) as e:
+                if readonly(e):
+                    raise
                 errors.append(f"{rel}: {e}")
                 print(f"   FEHLER: {e}", file=sys.stderr)
     save_state()
@@ -1003,6 +1013,8 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         try:
             atomic_copy(lambda tmp: download(f"/api/items/{bid}/file/{ino}/download", tmp), ipod / rel)
         except (OSError, requests.RequestException) as e:
+            if readonly(e):
+                raise
             errors.append(f"{rel}: {e}")
             print(f"   FEHLER: {e}", file=sys.stderr)
 
@@ -1251,6 +1263,8 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                     remove(old)
                 save_state()
             except (OSError, requests.RequestException) as err:
+                if readonly(err):
+                    raise
                 errors.append(f"{rel}: {err}")
                 print(f"   FEHLER: {err}", file=sys.stderr)
             finally:
@@ -1273,4 +1287,13 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OSError as e:
+        if not readonly(e):
+            raise
+        print(f"\nAbgebrochen: Das Dateisystem des iPods ist nur lesbar ({e.filename}).\n"
+              "Der Kernel hat einen Fehler im Dateisystem gefunden (dmesg zeigt ihn). Reparieren:\n"
+              "  iPod aushängen, dann  sudo fsck.vfat -a -w /dev/sdX2  (Gerät mit lsblk prüfen)\n"
+              "Danach neu syncen.", file=sys.stderr)
+        sys.exit(SYNC_READONLY)
