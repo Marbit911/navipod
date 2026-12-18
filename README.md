@@ -1,212 +1,210 @@
 # navipod
 
-Synchronisiert die Navidrome-Musikbibliothek (navidrome.example.com) auf den Rockbox-iPod,
-dazu optional Hörbücher aus Audiobookshelf und Podcasts aus Pocket Casts.
-Die Metadaten kommen aus Navidrome und werden beim Sync in die Dateien auf dem iPod geschrieben.
+Syncs a Navidrome music library to a Rockbox iPod, optionally along with audiobooks from Audiobookshelf and podcasts from Pocket Casts.
+The metadata comes from Navidrome and is written into the files on the iPod during the sync.
 
-- `navipod.py`: das Skript
-- `config.json`: Navidrome-Adresse und -Anmeldung, Pfad zum lokalen Musik-Spiegel, ggf. ABS- und Pocket-Casts-Zugang (vertraulich, nicht weitergeben)
-- `/.navipod.json` auf dem iPod: welche Datei vom Skript stammt (Musik, Bücher, Podcasts), der Pocket-Casts-Token und der Lesestand der Rockbox-Logs
+- `navipod.py`: the script
+- `config.json`: Navidrome address and login, path to a local copy of the music folder, ABS and Pocket Casts access if used (confidential, do not share)
+- `/.navipod.json` on the iPod: which files came from the script (music, books, podcasts), the Pocket Casts token and how far the Rockbox logs have been read
 
-## Navidrome einrichten
+## Setting up Navidrome
 
 In `config.json`:
 
 ```
 "server_url": "https://navidrome.example.com",
-"user": "<Benutzer>", "password": "<Passwort>",
-"local_roots": {"/music/Music": ["/home/<Benutzer>/Music", "P:\\…\\Music"]}
+"user": "<user>", "password": "<password>",
+"local_roots": {"/music/Music": ["/home/<user>/Music", "D:\\Music"]}
 ```
 
-- `library` ist optional: Name oder ID einer Navidrome-Bibliothek. Ohne Angabe kommen alle.
-- Playlists und Smart-Playlists (`.nsp`) kommen beide aus Navidrome. Navidrome wertet Smart-Playlists selbst aus.
-- Der Benutzer braucht in Navidrome die Download-Berechtigung (Standard).
-- **Lokaler Spiegel:** Navidrome meldet über die API normalerweise erfundene Pfade. Damit `local_roots` greift, nach dem ersten Lauf in Navidrome unter *Player* beim Player `navipod` „Echten Pfad melden“ einschalten. Der Schlüssel in `local_roots` ist der Musikordner, wie Navidrome ihn sieht (hier `/music/Music`). Ohne lädt das Skript alles von Navidrome, das geht auch, nur langsamer.
-- Cover werden immer als JPEG eingebettet (Rockbox liest kein PNG), dafür braucht es Pillow.
+- `library` is optional: name or ID of a Navidrome library. Without it, all libraries are synced.
+- Playlists and smart playlists (`.nsp`) both come from Navidrome. Navidrome evaluates smart playlists itself.
+- The user needs the download permission in Navidrome (the default).
+- **Local copy:** Through the API, Navidrome normally reports made-up paths. For `local_roots` to work, enable "Report Real Path" for the player `navipod` under *Players* in Navidrome after the first run. The key in `local_roots` is the music folder as Navidrome sees it (here `/music/Music`). Each value is one path or a list of paths; the first one that exists wins, so the same `config.json` works on Linux and Windows. Without a local copy the script downloads everything from Navidrome, which also works, just slower.
+- Covers are always embedded as JPEG (Rockbox cannot read PNG), which requires Pillow.
 
-### Umstieg von plex2ipod
+### Migrating from plex2ipod
 
-Beim ersten Lauf wird `/.plex2ipod.json` (bzw. `/.plex2pod.json`) auf dem iPod in `/.navipod.json` umbenannt. Titel, die schon am selben Pfad liegen, werden der Navidrome-ID zugeordnet und nicht neu kopiert. Ihre Tags bleiben die aus Plex, bis sich in Navidrome etwas ändert. Wer sie sofort angleichen will: einmal `--retag` (kopiert dann aber jede Datei neu). Titel ohne Gegenstück in Navidrome bleiben liegen, bis du einmal mit `--delete` syncst. Was schon an Plex gemeldet war, wird nicht nochmal an Navidrome gemeldet.
+On the first run, `/.plex2ipod.json` (or `/.plex2pod.json`) on the iPod is renamed to `/.navipod.json`. Tracks already at the same path are mapped to their Navidrome ID and not copied again. Their tags stay the ones from Plex until something changes in Navidrome. To align them right away, run `--retag` once (which copies every file again). Tracks without a match in Navidrome stay on the iPod until you sync once with `--delete`. Plays already reported to Plex are not reported to Navidrome again.
 
-## Benutzung (Terminal in diesem Ordner)
+## Usage (terminal in this folder)
 
 ```
-./navipod.py -n              # Probelauf, zeigt nur an
-./navipod.py                 # alles syncen (Musik, Hörbücher, Podcasts)
-./navipod.py -p "Fav"        # nur bestimmte Navidrome-Playlists (mehrfach möglich)
-./navipod.py --delete        # Titel löschen, die nicht mehr in Navidrome sind
-./navipod.py --prune         # Musik unter /Music löschen, die nicht vom Skript stammt
-./navipod.py --retag         # Tags aller Titel neu schreiben
-./navipod.py --only books    # nur Hörbücher (bzw. --only music, --only podcasts)
+./navipod.py -n              # dry run, only shows what would happen
+./navipod.py                 # sync everything (music, audiobooks, podcasts)
+./navipod.py -p "Fav"        # only certain Navidrome playlists (can be repeated)
+./navipod.py --delete        # delete tracks that are no longer in Navidrome
+./navipod.py --prune         # delete music under /Music that did not come from the script
+./navipod.py --retag         # rewrite the tags of all tracks
+./navipod.py --only books    # only audiobooks (or --only music, --only podcasts)
 ```
 
-Hörbücher und Podcasts laufen nur, wenn ihr Abschnitt in `config.json` steht.
+Audiobooks and podcasts only run if their section is present in `config.json`.
 
-## Gehörtes zurückmelden (Scrobbeln an Navidrome und Last.fm)
+## Reporting plays (scrobbling to Navidrome and Last.fm)
 
-Rockbox schreibt jede Wiedergabe nach `/.rockbox/playback.log` (in den Wiedergabe-Einstellungen das Wiedergabeprotokoll einschalten; in `/.rockbox/config.cfg` steht dann `play log: on`).
-Bei jedem Musik-Sync liest das Skript die neuen Zeilen und meldet jeden gehörten Titel weiter.
-Das Last.fm-Plugin von Rockbox und sein `/.scrobbler.log` braucht es dafür nicht (seit Rockbox 4.0 schreibt das Plugin nur noch auf Knopfdruck).
+Rockbox writes every playback to `/.rockbox/playback.log` (enable the playback log in the playback settings; `/.rockbox/config.cfg` then contains `play log: on`).
+On every music sync the script reads the new lines and reports each played track.
+The Rockbox Last.fm plugin and its `/.scrobbler.log` are not needed for this (since Rockbox 4.0 the plugin only writes on demand).
 
-**Rockwheel** schreibt kein `playback.log`, sondern bei eingeschaltetem Last.fm-Log jede Wiedergabe direkt ins `/.scrobbler.log`. Das Skript liest beide Logs; steht eine Wiedergabe in beiden, zählt sie nur einmal.
+**RockWheel** does not write a `playback.log`; with the Last.fm log enabled it writes every playback directly to `/.scrobbler.log`. The script reads both logs; a playback that appears in both counts only once.
 
-- Gemeldet wird, was mindestens zur Hälfte gespielt wurde und länger als 30 Sekunden ist. Übersprungene Titel zählen nicht. Im `.scrobbler.log` entscheidet die Wertung (`L` gehört, `S` übersprungen).
-- Zugeordnet wird über den Dateipfad: das Skript weiß, welche Datei zu welchem Navidrome-Titel gehört. Das `.scrobbler.log` hat keine Pfade, dort über Künstler, Album und Titel.
-- Podcasts und Hörbücher stehen auch im Log und werden ignoriert. Gehörte Dateien, die nicht mehr auf dem iPod liegen oder nicht aus Navidrome stammen, werden einmal aufgelistet und nicht gemeldet.
-- Was schon gemeldet wurde, steht im State, getrennt für Navidrome und Last.fm. So wird nichts doppelt gemeldet, auch wenn du im Plugin doch einmal exportierst. Die Logs selbst bleiben unverändert.
-- Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde.
-- Ganz abschalten: `"scrobble": false` in `config.json`.
+- Reported are tracks that were played at least halfway and are longer than 30 seconds. Skipped tracks do not count. In `.scrobbler.log` the rating decides (`L` listened, `S` skipped).
+- Tracks are matched by file path: the script knows which file belongs to which Navidrome track. `.scrobbler.log` has no paths, so there they are matched by artist, album and title.
+- Podcasts and audiobooks also appear in the log and are ignored. Played files that are no longer on the iPod or did not come from Navidrome are listed once and not reported.
+- What has been reported is stored in the state, separately for Navidrome and Last.fm. So nothing is reported twice, even if you do export from the plugin at some point. The logs themselves are left untouched.
+- In a dry run (`-n`) the script only shows what would be reported.
+- To turn it off completely: `"scrobble": false` in `config.json`.
 
-**Navidrome:** Der Wiedergabezähler steigt, „zuletzt gespielt“ ist die Hörzeit aus dem Log.
-Ist in Navidrome Last.fm (oder ListenBrainz) verbunden, reicht Navidrome die Wiedergaben selbst weiter.
-Dann den `lastfm`-Abschnitt in `config.json` weglassen, sonst kommt jeder Titel doppelt bei Last.fm an.
+**Navidrome:** The play count goes up, and "last played" is the listening time from the log.
+If Last.fm (or ListenBrainz) is connected in Navidrome, Navidrome forwards the plays itself.
+In that case leave out the `lastfm` section in `config.json`, otherwise every track arrives at Last.fm twice.
 
-**Last.fm:** Das Skript sendet die Titel selbst, mit der Hörzeit aus dem Log. In `config.json`:
+**Last.fm:** The script sends the tracks itself, with the listening time from the log. In `config.json`:
 
 ```
 "lastfm": {"api_key": "<API key>", "api_secret": "<Shared secret>"}
 ```
 
-Beides steht unter https://www.last.fm/api/accounts. Danach einmalig mit angeschlossenem iPod:
+You get both at https://www.last.fm/api/accounts. Then, once, with the iPod connected:
 
 ```
-./navipod.py --lastfm-login    # Adresse im Browser öffnen, Zugriff erlauben, Enter
+./navipod.py --lastfm-login    # open the address in the browser, allow access, press Enter
 ```
 
-- Der Sitzungsschlüssel liegt danach in `/.navipod.json` auf dem iPod und gilt damit auch unter Windows.
-- Die Hörzeit ist die Uhrzeit der iPod-Uhr. Liegt sie in der Zukunft oder mehr als knapp zwei Wochen zurück (z. B. Uhr nicht gestellt), nimmt Last.fm sie nicht an. Solche Titel werden direkt vor dem Sync-Zeitpunkt eingereiht.
-- Ohne Anmeldung wartet das Log einfach. Nach `--lastfm-login` wird beim nächsten Sync alles nachgereicht.
+- The session key is then stored in `/.navipod.json` on the iPod, so it also works on Windows.
+- The listening time is taken from the iPod's clock. If it lies in the future or more than about two weeks in the past (e.g. the clock was never set), Last.fm rejects it. Such tracks are queued right before the time of the sync.
+- Without a login the log simply waits. After `--lastfm-login`, the next sync submits everything.
 
-## Hörbücher aus Audiobookshelf
+## Audiobooks from Audiobookshelf
 
-Alle Bücher der ABS-Sammlung „iPod“ landen unter `/Audiobooks/<Autor>/<Titel>/`.
+All books in the ABS collection "iPod" end up under `/Audiobooks/<author>/<title>/`.
 In `config.json`:
 
 ```
-"audiobookshelf": {"server_url": "https://abs.example.com", "token": "<API-Key>", "collection": "iPod"}
+"audiobookshelf": {"server_url": "https://abs.example.com", "token": "<API key>", "collection": "iPod"}
 ```
 
-`collection` ist optional (Standard „iPod“). API-Key: Audiobookshelf → Einstellungen → API-Keys.
+`collection` is optional (default "iPod"). API key: Audiobookshelf → Settings → API Keys.
 
-So funktioniert der Sync:
+How the sync works:
 
-- Die Audiodateien werden unverändert kopiert (Originalnamen, keine neuen Tags), in der Reihenfolge aus ABS. In ABS ausgeschlossene Dateien werden übersprungen.
-- Eine Datei wird nur kopiert, wenn sie fehlt oder ihre Größe nicht stimmt. Ein abgebrochener Sync macht also beim nächsten Mal einfach weiter.
-- Das Buchcover liegt als `cover.jpg` im Buchordner, damit Rockbox es anzeigt.
-- Ein Buch aus der Sammlung nehmen → beim nächsten Sync wird es vom iPod gelöscht, leere Autorenordner auch. Gelöscht wird nur, was laut `/.navipod.json` vom Skript stammt.
-- Ändern sich Autor oder Titel in ABS, wandert das Buch in den neuen Ordner, und der alte wird aufgeräumt.
-- Fehlt die Sammlung, werden die Hörbücher übersprungen. Reicht der Platz nicht, auch, und das zählt dann als Fehler.
+- The audio files are copied unchanged (original names, no new tags), in the order from ABS. Files excluded in ABS are skipped.
+- A file is only copied if it is missing or its size does not match. An interrupted sync simply continues next time.
+- The book cover is placed as `cover.jpg` in the book folder so Rockbox shows it.
+- Remove a book from the collection → the next sync deletes it from the iPod, along with empty author folders. Only what `/.navipod.json` lists as coming from the script is deleted.
+- If the author or title changes in ABS, the book moves to the new folder and the old one is cleaned up.
+- If the collection is missing, audiobooks are skipped. The same happens if there is not enough space, which then counts as an error.
 
-Rockbox: Einstellungen → Wiedergabe → Automatisch fortsetzen → Benutzerdefiniert: `/Audiobooks/`.
+Rockbox: Settings → Playback Settings → Auto-Resume → Custom: `/Audiobooks/`.
 
-### Gehörtes an Audiobookshelf zurückmelden
+### Reporting listening progress to Audiobookshelf
 
-Vor dem Kopieren liest das Skript die Datenbank von RockWheel (`/.rockbox/database_idx.tcd`). Dort steht
-pro Datei, wie lange sie insgesamt gehört wurde, wann zuletzt und an welcher Stelle sie fortgesetzt wird.
-Daraus wird pro Buch und Tag eine Hörsitzung an ABS geschickt, wie es die Handy-App nach Offline-Hören tut:
+Before copying, the script reads RockWheel's database (`/.rockbox/database_idx.tcd`). It stores, per file,
+how long it has been listened to in total, when it was last played and where playback resumes.
+From that, one listening session per book and day is sent to ABS, just like the mobile app does after offline listening:
 
-- Die Hörzeit zählt in der ABS-Statistik (gesamt, pro Tag, pro Buch).
-- Der Fortschritt im Buch wird übernommen, aber nur, wenn er neuer ist als der in ABS. Wer zwischendurch am
-  Handy weitergehört hat, wird nicht zurückgesetzt. Am Ende des Buchs markiert ABS es nach seinen
-  Bibliothekseinstellungen als fertig.
-- Gemeldet wird nur, was seit dem letzten Sync dazugekommen ist (Stand im State). Beim ersten Mal kommt
-  alles, was RockWheel bisher gezählt hat.
-- RockWheel trägt Hörzeit und Datum erst ein, wenn ein Kapitel zu Ende gehört ist. Für das angefangene
-  Kapitel zählt die Position; als Datum gilt dann, wann RockWheel die Datenbank zuletzt geschrieben hat.
-- Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde. Abschalten: `"progress": false` im
-  `audiobookshelf`-Abschnitt.
-- Das Format der RockWheel-Datenbank ist nicht dokumentiert (ausgelesen für RockWheel 2.2.1). Erkennt das
-  Skript es nicht, meldet es nichts und sagt das.
+- The listening time counts in the ABS statistics (total, per day, per book).
+- The progress in the book is taken over, but only if it is newer than the one in ABS. If you kept listening
+  on your phone in between, your progress is not reset. At the end of the book, ABS marks it as finished
+  according to its library settings.
+- Only what was added since the last sync is reported (tracked in the state). The first time, everything
+  RockWheel has counted so far is reported.
+- RockWheel only records listening time and date once a chapter has been played to the end. For the chapter
+  in progress the position counts; the date is then the time RockWheel last wrote the database.
+- In a dry run (`-n`) the script only shows what would be reported. To turn it off: `"progress": false` in the
+  `audiobookshelf` section.
+- The format of the RockWheel database is undocumented (reverse-engineered for RockWheel 2.2.1). If the
+  script does not recognize it, it reports nothing and says so.
 
-## Podcasts aus Pocket Casts
+## Podcasts from Pocket Casts
 
-Alle Episoden aus „Up Next“ (oder alternativ den markierten Episoden) landen als
-Originaldatei unter `/Podcasts/<Podcast>/<JJJJ-MM-TT> – <Episodentitel>.<ext>`.
+All episodes in "Up Next" (or alternatively the starred episodes) end up as the
+original file under `/Podcasts/<podcast>/<YYYY-MM-DD> – <episode title>.<ext>`.
 In `config.json`:
 
 ```
-"pocketcasts": {"email": "<E-Mail>", "password": "<Passwort>", "source": "up_next", "mark_played": true}
+"pocketcasts": {"email": "<email>", "password": "<password>", "source": "up_next", "mark_played": true}
 ```
 
-`source` ist optional: `up_next` (Standard) oder `starred`. `mark_played` und `progress` sind optional, siehe unten.
+`source` is optional: `up_next` (default) or `starred`. `mark_played` and `progress` are optional, see below.
 
-So funktioniert der Sync:
+How the sync works:
 
-- Die Datei kommt direkt vom Podcast-Anbieter. Getaggt wird so: Titel = Episodentitel, Künstler/Album = Podcastname, Datum, Genre „Podcast“, dazu das Podcast-Cover (auch als `cover.jpg` im Ordner).
-- Eine Episode, die nicht mehr in der Quelle ist (gehört oder entfernt), wird beim nächsten Sync vom iPod gelöscht. Auch hier nur, was vom Skript stammt.
-- Pocket Casts hat keine offizielle API. Das Skript nutzt die inoffizielle Web-Player-API, die sich jederzeit ändern kann.
-- Nach dem ersten Login wird der Token in `/.navipod.json` auf dem iPod gespeichert und erst neu geholt, wenn er abläuft.
+- The file comes directly from the podcast host. It is tagged like this: title = episode title, artist/album = podcast name, date, genre "Podcast", plus the podcast cover (also as `cover.jpg` in the folder).
+- An episode that is no longer in the source (played or removed) is deleted from the iPod on the next sync. Again, only what came from the script.
+- Pocket Casts has no official API. The script uses the unofficial web player API, which can change at any time.
+- After the first login, the token is stored in `/.navipod.json` on the iPod and only fetched again when it expires.
 
-### Gehörtes an Pocket Casts zurückmelden
+### Reporting plays to Pocket Casts
 
-Das Skript liest die Datenbank von RockWheel (siehe Hörbücher) und, falls vorhanden, Rockbox' `/.rockbox/playback.log`.
+The script reads RockWheel's database (see audiobooks) and, if present, Rockbox's `/.rockbox/playback.log`.
 
-- **Fertig gehört** (`"mark_played": true`): Episoden, die zu Ende gehört wurden (im `playback.log`: mindestens
-  90 %), werden in Pocket Casts als gespielt markiert und (bei `up_next`) aus Up Next entfernt. Im selben
-  Lauf verschwinden sie dann auch vom iPod. Bei `starred` bleibt der Stern gesetzt, die Episode bleibt also
-  auf dem iPod, bis du den Stern entfernst.
-- **Angefangen** (Standard an, abschalten mit `"progress": false`): Die Position wird an Pocket Casts
-  gemeldet, damit die App dort weitermacht. Nur vorwärts: Steht die Episode in Pocket Casts schon weiter
-  oder ist sie dort gespielt, bleibt es dabei. Unter 30 Sekunden zählt nicht.
-- Was schon gemeldet wurde, steht im State, so wird nichts doppelt verarbeitet.
-- Pocket Casts' Hörstatistik lässt sich über die API nicht füllen.
+- **Finished** (`"mark_played": true`): Episodes played to the end (in `playback.log`: at least
+  90 %) are marked as played in Pocket Casts and (with `up_next`) removed from Up Next. In the same
+  run they then also disappear from the iPod. With `starred` the star stays, so the episode remains
+  on the iPod until you remove the star.
+- **Started** (on by default, turn off with `"progress": false`): The position is reported to Pocket Casts
+  so the app continues from there. Forward only: if the episode is already further along in Pocket Casts
+  or marked as played there, that stays. Less than 30 seconds does not count.
+- What has been reported is stored in the state, so nothing is processed twice.
+- Pocket Casts' listening statistics cannot be filled through the API.
 
-## Im Auto (Dock-Anschluss, z. B. Audi MMI)
+## In the car (dock connector, e.g. Audi MMI)
 
-Über den Dock-Anschluss fragt das Autoradio RockWheel nach Interpreten, Alben, Hörbüchern und Podcasts.
-RockWheel beantwortet davon nur die Playlists richtig (wie Rockbox, `apps/iap/iap-lingo4.c`): Interpreten und
-Alben zeigen nur die laufende Wiedergabeliste, Hörbücher und Podcasts sind leer. Darum legt das Skript zusätzlich an:
+Through the dock connector, the car stereo asks RockWheel for artists, albums, audiobooks and podcasts.
+RockWheel only answers the playlists correctly (like Rockbox, `apps/iap/iap-lingo4.c`): artists and
+albums only show the current playlist, audiobooks and podcasts are empty. That is why the script also creates:
 
-- pro Hörbuch eine Playlist `Hörbuch - <Titel>` mit allen Dateien in der Reihenfolge aus ABS
-- eine Playlist `Podcasts` mit allen Episoden auf dem iPod, in der Reihenfolge von Up Next
+- one playlist `Audiobook - <title>` per audiobook, with all files in the order from ABS
+- one playlist `Podcasts` with all episodes on the iPod, in Up Next order
 
-Fällt ein Buch aus der Sammlung, verschwindet seine Playlist beim nächsten Sync. Gelöscht werden nur
-Playlists, die das Skript selbst geschrieben hat (stehen im State).
+If a book is removed from the collection, its playlist disappears on the next sync. Only playlists the
+script wrote itself (listed in the state) are deleted.
 
-## Windows: automatisch beim Andocken
+## Windows: automatically when docking
 
-`ipod_watch.py` läuft unsichtbar im Hintergrund. Sobald der iPod (z. B. im Dock) als Laufwerk
-erscheint, startet er einmal den kompletten Sync (Musik, Hörbücher, Podcasts). Danach wirfst du den iPod
-von Hand aus. Mit `AUTO_EJECT = True` in `ipod_watch.py` wirft der Wächter ihn selbst aus; dann verlässt
-Rockbox den USB-Modus, und der iPod lädt nur noch und ist spielbereit.
+`ipod_watch.py` runs invisibly in the background. As soon as the iPod (e.g. in its dock) shows up as a drive,
+it runs the full sync once (music, audiobooks, podcasts). Afterwards you eject the iPod
+manually. With `AUTO_EJECT = True` in `ipod_watch.py` the watcher ejects it itself; Rockbox then leaves
+USB mode, and the iPod just charges and is ready to play.
 
-Einrichten (einmalig, Eingabeaufforderung im Projektordner):
+Setup (once, command prompt):
 
 ```
-git clone https://github.com/Marbit911/plex2ipod.git
-cd plex2ipod
+git clone https://github.com/Marbit911/navipod.git
+cd navipod
 py -m pip install requests mutagen pillow
-(config.json vom Linux-Rechner hierher kopieren)
-py navipod.py -n               # Probelauf mit angedocktem iPod
-py ipod_watch.py --install     # Autostart einrichten und Wächter starten
+(copy config.json here from the Linux machine)
+py navipod.py -n               # dry run with the iPod docked
+py ipod_watch.py --install     # set up autostart and start the watcher
 ```
 
-- `--install` legt `navipod-watch.pyw` in den Autostart-Ordner (`shell:startup`) und entfernt ein altes `plex2ipod-watch.pyw` bzw. `plex2pod-watch.pyw`. Ab dann startet der Wächter bei jeder Anmeldung. Mit `py ipod_watch.py --uninstall` wird das wieder entfernt.
-- Logs liegen in `logs\`: `watch.log` (erkannt, fertig, ausgeworfen) und pro Sync eine `sync-<Datum>.log` (die letzten 20).
-- Beim Sync erscheint eine Benachrichtigung und ein Fenster, das den Fortschritt live zeigt. Nach dem Sync schließt Enter das Fenster. Wer kein Fenster will, setzt `SHOW_TERMINAL = False` in `ipod_watch.py`.
-- Gesynct wird einmal pro Andocken. Taucht der iPod innerhalb von 10 Minuten nach einem Sync wieder auf, wird das übersprungen.
-- Ist `AUTO_EJECT` an und lässt sich der iPod nicht auswerfen (z. B. weil ein Explorer-Fenster darauf offen ist), steht das in `watch.log`. Dann einfach von Hand auswerfen.
-- Musik kommt unter Windows von einem lokalen Laufwerk: In `local_roots` stehen dafür beide Pfade, gilt der erste, der existiert. Ohne lokalen Spiegel lädt das Skript die Musik von Navidrome, das geht auch, nur langsamer.
-- Der State liegt auf dem iPod, Linux und Windows können sich also abwechseln.
+- `--install` puts `navipod-watch.pyw` into the startup folder (`shell:startup`) and removes an old `plex2ipod-watch.pyw` or `plex2pod-watch.pyw`. From then on the watcher starts at every login. `py ipod_watch.py --uninstall` removes it again.
+- Logs are in `logs\`: `watch.log` (detected, finished, ejected) and one `sync-<date>.log` per sync (the last 20).
+- During the sync a notification appears along with a window that shows the progress live. After the sync, Enter closes the window. If you do not want a window, set `SHOW_TERMINAL = False` in `ipod_watch.py`.
+- It syncs once per docking. If the iPod shows up again within 10 minutes after a sync, the sync is skipped.
+- If `AUTO_EJECT` is on and the iPod cannot be ejected (e.g. because an Explorer window is open on it), this is noted in `watch.log`. Then just eject it manually.
+- The state lives on the iPod, so Linux and Windows can take turns.
 
-## Linux (Ubuntu): automatisch beim Andocken
+## Linux (Ubuntu): automatically when docking
 
-Derselbe Wächter läuft unter Linux als systemd-Benutzerdienst. Sobald der Desktop den iPod einhängt,
-startet einmal der komplette Sync. Mit `AUTO_EJECT = True` wird der iPod danach ausgehängt und abgeschaltet.
+The same watcher runs on Linux as a systemd user service. As soon as the desktop mounts the iPod,
+the full sync runs once. With `AUTO_EJECT = True` the iPod is unmounted and powered off afterwards.
 
 ```
-./ipod_watch.py --install      # Dienst einrichten und starten (ab dann bei jeder Anmeldung)
-./ipod_watch.py --uninstall    # Dienst stoppen und entfernen
+./ipod_watch.py --install      # set up and start the service (from then on at every login)
+./ipod_watch.py --uninstall    # stop and remove the service
 systemctl --user status navipod-watch.service
 ```
 
-- Logs, Benachrichtigungen, einmal pro Andocken und die 10-Minuten-Sperre funktionieren wie unter Windows.
-- Der iPod lässt sich nur auswerfen, wenn nichts mehr darauf zugreift. Ein offenes Fenster der Dateiverwaltung oder ein Terminal im iPod-Ordner blockiert das. Dann steht es in `watch.log`, und du wirfst ihn von Hand aus.
-- `--install` entfernt einen alten `plex2ipod-watch.service` bzw. `plex2pod-watch.service`.
-- Nach Änderungen an `ipod_watch.py`: `systemctl --user restart navipod-watch.service`.
+- Logs, notifications, once per docking and the 10-minute cooldown work as on Windows.
+- The iPod can only be ejected when nothing accesses it anymore. An open file manager window or a terminal in the iPod folder blocks it. This is then noted in `watch.log`, and you eject it manually.
+- `--install` removes an old `plex2ipod-watch.service` or `plex2pod-watch.service`.
+- After changes to `ipod_watch.py`: `systemctl --user restart navipod-watch.service`.
 
-## Danach
+## Afterwards
 
-Auf dem iPod: Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.
+On the iPod: Settings → General Settings → Database → Update Now.
 
-Voraussetzung: Python 3 mit `requests`, `mutagen` und `pillow`.
+Requirements: Python 3 with `requests`, `mutagen` and `pillow`.

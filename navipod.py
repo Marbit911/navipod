@@ -1,37 +1,37 @@
 #!/usr/bin/env python3
-"""navipod: Navidrome-Musikbibliothek auf einen Rockbox-iPod synchronisieren.
+"""navipod: sync a Navidrome music library to a Rockbox iPod.
 
-Navidrome ist die einzige Quelle der Wahrheit: Dateien kommen vom Navidrome-Server
-(oder, falls vorhanden, schneller aus einem lokalen Spiegel desselben Ordners),
-und die Metadaten aus Navidrome (Titel, Künstler, Album, Nummer, Jahr, Genre, Cover)
-werden beim Sync in die Dateien auf dem iPod geschrieben. Die Quelldateien
-werden nie verändert.
+Navidrome is the single source of truth: files come from the Navidrome server
+(or, if available, faster from a local mirror of the same folder), and the
+metadata from Navidrome (title, artist, album, track number, year, genre, cover)
+is written into the files on the iPod during the sync. The source files are
+never modified.
 
-Konfiguration: config.json im selben Ordner wie dieses Skript
+Configuration: config.json in the same folder as this script
   {
     "server_url": "https://navidrome.example.com",
-    "user": "...", "password": "...",         # Navidrome-Anmeldung
-    "library": "Music",                        # optional, Name oder ID der Bibliothek
-    "ipod_mount": "/media/marius/IPOD VON MA", # optional, sonst automatisch
-    "local_roots": {"/music/Music": ["/home/.../Music", "P:\\..."]},  # optional, Navidrome-Pfad -> lokal
-                                               # (ein Pfad oder Liste, der erste vorhandene gilt)
-    "audiobookshelf": {                          # optional, Hörbücher
+    "user": "...", "password": "...",         # Navidrome login
+    "library": "Music",                        # optional, library name or ID
+    "ipod_mount": "/media/<user>/IPOD",        # optional, detected automatically otherwise
+    "local_roots": {"/music/Music": ["/home/.../Music", "P:\\..."]},  # optional, Navidrome path -> local
+                                               # (one path or a list, the first existing one wins)
+    "audiobookshelf": {                          # optional, audiobooks
       "server_url": "https://abs.example.com",
-      "token": "...",                            # ABS API-Key
-      "collection": "iPod",                      # optional, Standard "iPod"
-      "progress": true                           # optional, RockWheel-Hörzeit -> ABS (Standard an)
+      "token": "...",                            # ABS API key
+      "collection": "iPod",                      # optional, default "iPod"
+      "progress": true                           # optional, RockWheel listening time -> ABS (default on)
     },
-    "pocketcasts": {                             # optional, Podcasts
+    "pocketcasts": {                             # optional, podcasts
       "email": "...", "password": "...",
-      "source": "up_next",                       # optional, oder "starred"
-      "mark_played": true,                       # optional, zu Ende gehört -> gespielt
-      "progress": true                           # optional, Position angefangener Episoden (Standard an)
+      "source": "up_next",                       # optional, or "starred"
+      "mark_played": true,                       # optional, finished -> played
+      "progress": true                           # optional, position of started episodes (default on)
     },
-    "scrobble": true,                            # optional, Rockbox-playback.log -> Navidrome (Standard an)
+    "scrobble": true,                            # optional, Rockbox playback.log -> Navidrome (default on)
     "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, playback.log -> Last.fm
   }
 
-Status auf dem iPod: /.navipod.json (welche Datei zu welchem Navidrome-Titel gehört).
+State on the iPod: /.navipod.json (which file belongs to which Navidrome track).
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def fetch(s: requests.Session, url: str, dst: Path, **params):
             if attempt == RETRIES or (status is not None and status < 500 and status != 429):
                 raise
             wait = 2 * 2 ** attempt  # 2, 4, 8 Sekunden
-            print(f"   Download abgebrochen, neuer Versuch {attempt + 1}/{RETRIES} in {wait} s …", flush=True)
+            print(f"   Download interrupted, retry {attempt + 1}/{RETRIES} in {wait} s …", flush=True)
             time.sleep(wait)
 
 
@@ -121,7 +121,7 @@ class Navidrome:
         data = r.json()["subsonic-response"]
         if data["status"] != "ok":
             err = data.get("error", {})
-            raise requests.RequestException(f"Navidrome: {err.get('message')} (Fehler {err.get('code')})")
+            raise requests.RequestException(f"Navidrome: {err.get('message')} (error {err.get('code')})")
         return data
 
     def paged(self, endpoint: str, keys: tuple[str, str], offset: str, **params) -> list[dict]:
@@ -139,7 +139,7 @@ class Navidrome:
         for f in self.get("getMusicFolders").get("musicFolders", {}).get("musicFolder", []):
             if str(wanted) in (str(f["id"]), f.get("name")):
                 return f["id"]
-        sys.exit(f"Keine Musikbibliothek gefunden ({wanted!r}).")
+        sys.exit(f"No music library found ({wanted!r}).")
 
     def songs(self, folder) -> list[dict]:
         # leere Suche: alle Titel
@@ -190,20 +190,20 @@ def find_ipod(cfg: dict) -> Path:
     if cfg.get("ipod_mount"):
         p = Path(cfg["ipod_mount"])
         if not p.is_dir():
-            sys.exit(f"iPod nicht gefunden: {p}")
+            sys.exit(f"iPod not found: {p}")
         return p
     if os.name == "nt":
         for letter in string.ascii_uppercase[2:]:  # A:/B: überspringen
             p = Path(f"{letter}:/")
             if (p / ".rockbox").is_dir():
                 return p
-        sys.exit("Kein Rockbox-iPod gefunden. Angeschlossen?")
+        sys.exit("No Rockbox iPod found. Is it connected?")
     for base in (Path("/media") / os.environ.get("USER", ""), Path("/run/media") / os.environ.get("USER", "")):
         if base.is_dir():
             for p in base.iterdir():
                 if (p / ".rockbox").is_dir():
                     return p
-    sys.exit("Kein Rockbox-iPod gefunden. Angeschlossen und gemountet?")
+    sys.exit("No Rockbox iPod found. Is it connected and mounted?")
 
 
 def safe(name: str) -> str:
@@ -223,9 +223,9 @@ def target_rel(track: dict) -> str:
     disc = track.get("discNumber") or 1
     num = track.get("track")
     prefix = (f"{disc}-" if disc > 1 else "") + (f"{num:02d} " if num else "")
-    return "/".join([MUSIC_DIR, safe(album_artist(track) or "Unbekannt"),
-                     safe(track.get("album") or "Unbekannt"),
-                     safe(prefix + (track.get("title") or "Unbekannt"))[:120] + ext])
+    return "/".join([MUSIC_DIR, safe(album_artist(track) or "Unknown"),
+                     safe(track.get("album") or "Unknown"),
+                     safe(prefix + (track.get("title") or "Unknown"))[:120] + ext])
 
 
 def file_id(track: dict) -> str:
@@ -283,14 +283,14 @@ def adopt_plex(known: dict, all_tracks: dict, covers: dict):
             known[key] = {"path": known.pop(old)["path"], "file": file_id(t),
                           "tags": tag_hash(build_tags(t), covers.get(t.get("albumId")))}
             adopted += 1
-    print(f"Umstieg von Plex: {adopted} Titel übernommen"
-          + (f", {len(plex)} ohne Gegenstück in Navidrome (mit --delete löschen)." if plex else "."))
+    print(f"Migration from Plex: {adopted} tracks adopted"
+          + (f", {len(plex)} without a match in Navidrome (remove with --delete)." if plex else "."))
 
 
 def write_tags(path: Path, tags: dict, cover: bytes | None, ext: str):
     f = mutagen.File(path, easy=True)
     if f is None:
-        raise ValueError("unbekanntes Format")
+        raise ValueError("unknown format")
     if f.tags is None:
         f.add_tags()
     f.delete()  # alte Tags weg, Navidrome gilt
@@ -363,13 +363,13 @@ def write_playlists(ipod: Path, lists: dict[str, list[str]], owned: list[str], d
     folder = ipod / PLAYLIST_DIR
     files = {safe(name)[:120] + ".m3u8": rels for name, rels in lists.items() if rels}
     for name, rels in files.items():
-        print(f"Playlist: {name[:-5]} ({len(rels)} Dateien)")
+        print(f"Playlist: {name[:-5]} ({len(rels)} files)")
         if not dry:
             folder.mkdir(exist_ok=True)
             (folder / name).write_text("#EXTM3U\n" + "".join(f"/{r}\n" for r in rels), encoding="utf-8")
     for name in owned:
         if name not in files:
-            print(f"lösche {PLAYLIST_DIR}/{name}")
+            print(f"deleting {PLAYLIST_DIR}/{name}")
             if not dry:
                 (folder / name).unlink(missing_ok=True)
     owned[:] = list(files)
@@ -420,24 +420,24 @@ class LastFM:
                 e = PermissionError(f"Last.fm: {data.get('message')}")
                 e.code = data["error"]
                 raise e
-            raise requests.RequestException(f"Last.fm: {data.get('message')} (Fehler {data['error']})")
+            raise requests.RequestException(f"Last.fm: {data.get('message')} (error {data['error']})")
         return data
 
     def login(self):
         """Einmalige Freigabe im Browser, danach Sitzungsschlüssel holen."""
         token = self.call("auth.getToken")["token"]
         url = f"https://www.last.fm/api/auth/?api_key={self.cfg['api_key']}&token={token}"
-        print(f"Diese Adresse im Browser öffnen und den Zugriff erlauben:\n  {url}")
+        print(f"Open this address in your browser and allow access:\n  {url}")
         webbrowser.open(url)
         while True:
-            input("Erst im Browser auf „Zugriff erlauben“ klicken, dann hier Enter drücken … ")
+            input("Click “Yes, allow access” in the browser first, then press Enter here … ")
             try:
                 session = self.call("auth.getSession", token=token)["session"]
                 break
             except PermissionError as e:
                 if e.code != 14:  # 14: Freigabe im Browser fehlt noch, der Token bleibt gültig
                     raise
-                print("Last.fm hat die Freigabe noch nicht bekommen (Abbrechen mit Strg+C).")
+                print("Last.fm has not received the authorization yet (cancel with Ctrl+C).")
         self.cache.update(session=session["key"], user=session["name"])
 
     def scrobble(self, plays: list[tuple[list[str], int]]) -> int:
@@ -480,7 +480,7 @@ def rockwheel_db(ipod: Path) -> dict[str, dict]:
         return {}
     magic, _, count, *_, head, size = struct.unpack_from("<8I", idx)
     if magic != RW_MAGIC or size != 104:
-        print("RockWheel-Datenbank in unbekanntem Format – Hörfortschritt wird nicht gemeldet.", file=sys.stderr)
+        print("RockWheel database in an unknown format – listening progress will not be reported.", file=sys.stderr)
         return {}
     db = {}
     for k in range(min(count, (len(idx) - head) // size)):
@@ -571,7 +571,7 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
     steht im State, so wird nichts doppelt gemeldet, auch wenn Rockbox oder das Last.fm-Plugin die
     Logs umbenennt. Steht eine Wiedergabe in beiden Logs, zählt die aus dem playback.log."""
     if lf_cfg and not (lf_cfg.get("api_key") and lf_cfg.get("api_secret")):
-        print('Last.fm übersprungen: in config.json fehlt "api_key" oder "api_secret".', file=sys.stderr)
+        print('Last.fm skipped: "api_key" or "api_secret" is missing in config.json.', file=sys.stderr)
         lf_cfg = None
     rows = read_plays(ipod)
     srows = read_scrobbles(ipod)
@@ -600,7 +600,7 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
     # nach einem vollständigen Lauf: alles erledigt, Verschwundenes vergessen
     everything = [r[0] for r in rows] + [r[0] for r in srows]
     if all(i in seen[t] for i in everything for t in targets):
-        print("Wiedergabelog: nichts Neues.")
+        print("Playback log: nothing new.")
         return []
 
     # Zuordnung über den Pfad: der State weiß, welche Datei zu welchem Navidrome-Titel gehört.
@@ -647,7 +647,7 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
             unknown.append(f"{f[0]} – {f[2]}")
     plays.sort(key=lambda p: int(p[1][6]))
     for _, f, _ in plays:
-        print(f"gehört: {f[0]} – {f[2]}")
+        print(f"played: {f[0]} – {f[2]}")
     errors = []
 
     # Navidrome: Wiedergabezähler und Verlauf, mit Hörzeit
@@ -659,11 +659,11 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
                 nd.scrobble(key, ts)
             done["navidrome"].append(ident)
         done["navidrome"] = everything
-        print(f"Wiedergabelog: {len(todo)} gehörte Titel an Navidrome gemeldet.")
+        print(f"Playback log: {len(todo)} played tracks reported to Navidrome.")
     except requests.RequestException as e:
         # bis hierher Gemeldetes merken, der Rest kommt beim nächsten Sync
-        print(f"Scrobbeln an Navidrome abgebrochen: {e}", file=sys.stderr)
-        errors.append(f"Scrobbeln (Navidrome): {e}")
+        print(f"Scrobbling to Navidrome aborted: {e}", file=sys.stderr)
+        errors.append(f"Scrobbling (Navidrome): {e}")
     save_state()
 
     # Last.fm: mit Hörzeit
@@ -673,9 +673,9 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
         todo = [p for p in plays if p[0] not in seen["lastfm"]]
         times = play_times([f for _, f, _ in todo], int(time.time()))
         if not lf_cache.get("session"):
-            print("Last.fm ist noch nicht freigegeben – einmal ./navipod.py --lastfm-login ausführen. "
-                  f"{len(todo)} Titel warten.", file=sys.stderr)
-            errors.append("Last.fm: nicht angemeldet (--lastfm-login)")
+            print("Last.fm is not authorized yet – run ./navipod.py --lastfm-login once. "
+                  f"{len(todo)} tracks waiting.", file=sys.stderr)
+            errors.append("Last.fm: not logged in (--lastfm-login)")
         else:
             try:
                 accepted = 0
@@ -685,18 +685,18 @@ def scrobble_plays(nd: Navidrome, lf_cfg: dict | None, ipod: Path, state: dict, 
                         accepted += lf.scrobble([(f, ts) for (_, f, _), ts in zip(batch, times[i:])])
                     done["lastfm"] += [p[0] for p in batch]
                 done["lastfm"] = everything
-                print(f"Wiedergabelog: {len(todo)} gehörte Titel an Last.fm gesendet"
-                      + (f", {accepted} angenommen." if not dry else "."))
+                print(f"Playback log: {len(todo)} played tracks sent to Last.fm"
+                      + (f", {accepted} accepted." if not dry else "."))
             except PermissionError as e:
-                print(f"{e} – bitte ./navipod.py --lastfm-login ausführen.", file=sys.stderr)
+                print(f"{e} – please run ./navipod.py --lastfm-login.", file=sys.stderr)
                 errors.append(str(e))
             except (requests.RequestException, ValueError, KeyError) as e:
-                print(f"Scrobbeln an Last.fm abgebrochen: {e}", file=sys.stderr)
-                errors.append(f"Scrobbeln (Last.fm): {e}")
+                print(f"Scrobbling to Last.fm aborted: {e}", file=sys.stderr)
+                errors.append(f"Scrobbling (Last.fm): {e}")
         save_state()
 
     if unknown:
-        print(f"   {len(unknown)} gehörte Titel nicht mehr auf dem iPod oder nicht aus Navidrome:")
+        print(f"   {len(unknown)} played tracks no longer on the iPod or not from Navidrome:")
     for u in dict.fromkeys(unknown):
         print(f"   ? {u}")
     return errors
@@ -723,35 +723,35 @@ def single_run():
             import fcntl
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("Es läuft schon ein Sync (Wächter oder von Hand) – abgebrochen.", file=sys.stderr)
+        print("A sync is already running (watcher or manual) – aborted.", file=sys.stderr)
         sys.exit(SYNC_BUSY)
     return f
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Navidrome-Musik auf den iPod (Rockbox) synchronisieren.")
-    ap.add_argument("-n", "--dry-run", action="store_true", help="nur anzeigen, nichts ändern")
+    ap = argparse.ArgumentParser(description="Sync Navidrome music to the iPod (Rockbox).")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="only show what would happen, change nothing")
     ap.add_argument("-p", "--playlist", action="append", metavar="NAME",
-                    help="nur diese Navidrome-Playlist(s) syncen statt der ganzen Bibliothek")
+                    help="sync only these Navidrome playlist(s) instead of the whole library")
     ap.add_argument("--delete", action="store_true",
-                    help="vom Skript kopierte Titel löschen, die nicht mehr in der Auswahl sind")
+                    help="delete tracks copied by the script that are no longer in the selection")
     ap.add_argument("--prune", action="store_true",
-                    help="ALLE Audiodateien unter /Music löschen, die nicht vom Skript stammen "
-                         "(z. B. alte, doppelte Kopien)")
-    ap.add_argument("--retag", action="store_true", help="Tags aller Titel neu schreiben")
+                    help="delete ALL audio files under /Music that did not come from the script "
+                         "(e.g. old, duplicate copies)")
+    ap.add_argument("--retag", action="store_true", help="rewrite the tags of all tracks")
     ap.add_argument("--only", choices=["music", "books", "podcasts"],
-                    help="nur Musik (Navidrome), Hörbücher (Audiobookshelf) oder Podcasts (Pocket Casts) syncen")
+                    help="sync only music (Navidrome), audiobooks (Audiobookshelf) or podcasts (Pocket Casts)")
     ap.add_argument("--lastfm-login", action="store_true",
-                    help="einmalig: Zugriff auf dein Last.fm-Konto im Browser freigeben")
+                    help="one-time: authorize access to your Last.fm account in the browser")
     args = ap.parse_args()
     lock = None if args.dry_run else single_run()  # noqa: F841 - muss offen bleiben
 
     if not CONFIG_PATH.exists():
-        sys.exit(f"Konfiguration fehlt: {CONFIG_PATH}")
+        sys.exit(f"Configuration missing: {CONFIG_PATH}")
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     ipod = find_ipod(cfg)
     dry = args.dry_run
-    print(f"iPod: {ipod}" + ("   [Probelauf]" if dry else ""))
+    print(f"iPod: {ipod}" + ("   [dry run]" if dry else ""))
 
     state_path = ipod / STATE_NAME
     # der neueste vorhandene State gilt, ältere Namen werden ersetzt
@@ -773,9 +773,9 @@ def main():
         # z. B. Strom weg, während RockWheel schrieb: fsck kürzt die Datei dann oder sie ist unlesbar
         state = load(ipod / BACKUP_NAME)
         if state is None:
-            sys.exit(f"Der State {src.name} auf dem iPod ist unlesbar, und es gibt keine Sicherung. "
-                     "Dateisystem prüfen (fsck.fat), dann den State löschen: der nächste Sync kopiert alles neu.")
-        print(f"Der State {src.name} ist unlesbar – nehme die Sicherung vom letzten Lauf.", file=sys.stderr)
+            sys.exit(f"The state {src.name} on the iPod is unreadable and there is no backup. "
+                     "Check the file system (fsck.fat), then delete the state: the next sync copies everything again.")
+        print(f"The state {src.name} is unreadable – using the backup from the last run.", file=sys.stderr)
     state.setdefault("tracks", {})
     state.setdefault("books", {})
     state.setdefault("podcasts", {})
@@ -788,16 +788,16 @@ def main():
 
     if args.lastfm_login:
         if not (cfg.get("lastfm", {}).get("api_key") and cfg["lastfm"].get("api_secret")):
-            sys.exit('In config.json fehlt "lastfm": {"api_key": "...", "api_secret": "..."}.')
+            sys.exit('config.json is missing "lastfm": {"api_key": "...", "api_secret": "..."}.')
         lf = LastFM(cfg["lastfm"], state.setdefault("lastfm", {}))
         try:
             lf.login()
         except (PermissionError, requests.RequestException, ValueError, KeyError) as e:
-            sys.exit(f"Last.fm-Anmeldung fehlgeschlagen: {e}")
+            sys.exit(f"Last.fm login failed: {e}")
         except (KeyboardInterrupt, EOFError):
-            sys.exit("\nAbgebrochen.")
+            sys.exit("\nCancelled.")
         save_state()
-        return print(f"Angemeldet als {lf.cache['user']}. Ab jetzt scrobbelt jeder Sync.")
+        return print(f"Logged in as {lf.cache['user']}. From now on every sync scrobbles.")
 
     errors = []
     if args.only in (None, "music"):
@@ -806,16 +806,16 @@ def main():
         if "audiobookshelf" in cfg:
             errors += sync_books(cfg["audiobookshelf"], ipod, state, save_state, dry)
         elif args.only == "books":
-            sys.exit("Kein \"audiobookshelf\"-Abschnitt in config.json.")
+            sys.exit("No \"audiobookshelf\" section in config.json.")
     if args.only in (None, "podcasts"):
         if "pocketcasts" in cfg:
             errors += sync_podcasts(cfg["pocketcasts"], ipod, state, save_state, dry)
         elif args.only == "podcasts":
-            sys.exit("Kein \"pocketcasts\"-Abschnitt in config.json.")
+            sys.exit("No \"pocketcasts\" section in config.json.")
 
     if not dry and state_path.exists():
         shutil.copyfile(state_path, ipod / BACKUP_NAME)
-    print(f"\nFertig. {len(errors)} Fehler." if errors else "\nFertig.")
+    print(f"\nDone. {len(errors)} errors." if errors else "\nDone.")
     for e in errors:
         print("  " + e, file=sys.stderr)
     sys.exit(1 if errors else 0)
@@ -826,7 +826,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     roots = cfg.get("local_roots", {})
     dry = args.dry_run
     known = state["tracks"]
-    print("\n── Musik (Navidrome) ──")
+    print("\n── Music (Navidrome) ──")
 
     # Auswahl aus Navidrome holen
     folder = nd.library(cfg.get("library"))
@@ -843,8 +843,8 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     if args.playlist:
         missing = [n for n in args.playlist if n not in pl_items]
         if missing:
-            sys.exit(f"Playlist(s) nicht gefunden: {', '.join(missing)}\n"
-                     f"Vorhanden: {', '.join(pl_items)}")
+            sys.exit(f"Playlist(s) not found: {', '.join(missing)}\n"
+                     f"Available: {', '.join(pl_items)}")
         wanted = {k for n in args.playlist for k in pl_items[n] if k in all_tracks}
     else:
         wanted = set(all_tracks)
@@ -872,11 +872,11 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
     # Auch geänderte Tags gehen als ganze Datei auf den iPod (siehe unten)
     total = new_bytes + sum(p[1].get("size", 0) for p in retag)
     free = shutil.disk_usage(ipod).free
-    print(f"Navidrome: {len(all_tracks)} Titel, Auswahl: {len(wanted)}")
-    print(f"Zu kopieren: {len(plan)} ({human(new_bytes)}), nur Tags: {len(retag)}, "
-          f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
+    print(f"Navidrome: {len(all_tracks)} tracks, selected: {len(wanted)}")
+    print(f"To copy: {len(plan)} ({human(new_bytes)}), tags only: {len(retag)}, "
+          f"to delete: {len(stale)}   free on iPod: {human(free)}")
     if new_bytes > free:
-        sys.exit("Nicht genug Platz auf dem iPod.")
+        sys.exit("Not enough space on the iPod.")
 
     covers: dict[str, bytes | None] = {}
     covered: set[Path] = set()  # Ordner, deren cover.jpg in diesem Lauf schon geschrieben ist
@@ -923,7 +923,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
         for i, (key, t, rel, tags, th) in enumerate(plan + retag, 1):
             dst = ipod / rel
             is_copy = i <= len(plan)
-            label = f"[{i}/{len(plan) + len(retag)}] {'kopiere' if is_copy else 'Tags  '} {rel[len(MUSIC_DIR) + 1:]}"
+            label = f"[{i}/{len(plan) + len(retag)}] {'copying' if is_copy else 'tagging'} {rel[len(MUSIC_DIR) + 1:]}"
             print(label, flush=True)
             if dry:
                 continue
@@ -944,17 +944,17 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
                 if i % 10 == 0:
                     save_state()
                     rate = done_bytes / max(time.time() - t0, 1)
-                    print(f"   … {human(done_bytes)} von {human(total)} ({human(rate)}/s)", flush=True)
+                    print(f"   … {human(done_bytes)} of {human(total)} ({human(rate)}/s)", flush=True)
             except (OSError, requests.RequestException, mutagen.MutagenError, ValueError) as e:
                 if readonly(e):
                     raise
                 errors.append(f"{rel}: {e}")
-                print(f"   FEHLER: {e}", file=sys.stderr)
+                print(f"   ERROR: {e}", file=sys.stderr)
     save_state()
 
     def remove(rel: str):
         p = ipod / rel
-        print(f"lösche {rel}")
+        print(f"deleting {rel}")
         if not dry and p.exists():
             p.unlink()
             for d in (p.parent, p.parent.parent):
@@ -977,7 +977,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
         extra = [p for p in (ipod / MUSIC_DIR).rglob("*")
                  if p.is_file() and p.suffix.lower() in AUDIO_EXT
                  and not used(p.relative_to(ipod).as_posix())]
-        print(f"Prune: {len(extra)} fremde Audiodateien unter /{MUSIC_DIR}")
+        print(f"Prune: {len(extra)} foreign audio files under /{MUSIC_DIR}")
         for p in extra:
             remove(p.relative_to(ipod).as_posix())
     save_state()
@@ -989,7 +989,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
         keys = [k for k in keys if k in known and k in all_tracks]
         if not keys:
             continue
-        print(f"Playlist: {title} ({len(keys)} Titel)")
+        print(f"Playlist: {title} ({len(keys)} tracks)")
         if not dry:
             lines = ["#EXTM3U"]
             for k in keys:
@@ -999,7 +999,7 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
             (ipod / PLAYLIST_DIR / f"{safe(title)}.m3u8").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if plan and not dry:
-        print("Tipp: Auf dem iPod Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.")
+        print("Tip: on the iPod, Settings → General Settings → Database → Update Now.")
     return errors
 
 
@@ -1054,9 +1054,9 @@ def report_books(s: requests.Session, url: str, books: dict, durations: dict, ip
         if not dry:
             seen.update(reset)
     for sess, _ in sessions:
-        print(f"gehört: {books[sess['libraryItemId']][0]} – {human_time(sess['timeListening'])} am "
-              f"{time.strftime('%d.%m.', time.localtime(sess['updatedAt'] / 1000))}, "
-              f"Position {human_time(sess['currentTime'])}")
+        print(f"listened: {books[sess['libraryItemId']][0]} – {human_time(sess['timeListening'])} on "
+              f"{time.strftime('%Y-%m-%d', time.localtime(sess['updatedAt'] / 1000))}, "
+              f"position {human_time(sess['currentTime'])}")
     if dry:
         return
     if not sessions:
@@ -1070,14 +1070,14 @@ def report_books(s: requests.Session, url: str, books: dict, durations: dict, ip
         if sess["id"] in ok:
             seen.update(files)
         else:
-            print(f"   ABS hat die Sitzung für {books[sess['libraryItemId']][0]} abgelehnt", file=sys.stderr)
+            print(f"   ABS rejected the session for {books[sess['libraryItemId']][0]}", file=sys.stderr)
     save_state()
 
 
 def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) -> list[str]:
     """Alle Bücher der ABS-Sammlung (Standard "iPod") nach /Audiobooks/<Autor>/<Titel>/ kopieren.
     Bücher, die aus der Sammlung entfernt wurden, werden vom iPod gelöscht. Dateien bleiben unverändert."""
-    print("\n── Hörbücher (Audiobookshelf) ──")
+    print("\n── Audiobooks (Audiobookshelf) ──")
     s = requests.Session()
     s.headers.update({"Authorization": f"Bearer {abs_cfg['token']}"})
     url = abs_cfg["server_url"].rstrip("/")
@@ -1089,7 +1089,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
     r.raise_for_status()
     coll = next((c for c in r.json()["collections"] if c["name"] == name), None)
     if coll is None:
-        print(f"Sammlung {name!r} nicht gefunden – Hörbücher übersprungen.")
+        print(f"Collection {name!r} not found – audiobooks skipped.")
         return []
 
     # Plan: welche Dateien gehören wohin
@@ -1099,8 +1099,8 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         r.raise_for_status()
         item = r.json()
         meta = item["media"]["metadata"]
-        folder = "/".join([BOOK_DIR, safe(meta.get("authorName") or "Unbekannt"),
-                           safe(meta.get("title") or "Unbekannt")[:120]])
+        folder = "/".join([BOOK_DIR, safe(meta.get("authorName") or "Unknown"),
+                           safe(meta.get("title") or "Unknown")[:120]])
         files = [(f["ino"], f"{folder}/{safe(f['metadata']['filename'])}", f["metadata"]["size"])
                  for f in sorted(item["media"].get("audioFiles", []), key=lambda f: f["index"])
                  if not f.get("exclude")]
@@ -1114,25 +1114,25 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         try:
             report_books(s, url, books, durations, ipod, state, save_state, dry)
         except (requests.RequestException, ValueError, KeyError) as e:
-            print(f"Hörfortschritt nicht gemeldet: {e}", file=sys.stderr)
-            errors.append(f"Hörfortschritt (ABS): {e}")
+            print(f"Listening progress not reported: {e}", file=sys.stderr)
+            errors.append(f"Listening progress (ABS): {e}")
 
     todo = [(bid, ino, rel, size) for bid, (_, _, files) in books.items() for ino, rel, size in files
             if not ((ipod / rel).is_file() and (ipod / rel).stat().st_size == size)]
     total = sum(t[3] for t in todo)
     free = shutil.disk_usage(ipod).free
     stale = [bid for bid in known if bid not in books]
-    print(f"Sammlung {name!r}: {len(books)} Bücher. Zu kopieren: {len(todo)} Dateien ({human(total)}), "
-          f"zu löschen: {len(stale)} Bücher   frei auf iPod: {human(free)}")
+    print(f"Collection {name!r}: {len(books)} books. To copy: {len(todo)} files ({human(total)}), "
+          f"to delete: {len(stale)} books   free on iPod: {human(free)}")
     if total > free:
-        print("Nicht genug Platz auf dem iPod – Hörbücher übersprungen.", file=sys.stderr)
-        return ["Hörbücher: nicht genug Platz auf dem iPod"]
+        print("Not enough space on the iPod – audiobooks skipped.", file=sys.stderr)
+        return ["Audiobooks: not enough space on the iPod"]
 
     def download(path: str, dst: Path, **params):
         fetch(s, url + path, dst, **params)
 
     for i, (bid, ino, rel, size) in enumerate(todo, 1):
-        print(f"[{i}/{len(todo)}] kopiere {rel[len(BOOK_DIR) + 1:]} ({human(size)})", flush=True)
+        print(f"[{i}/{len(todo)}] copying {rel[len(BOOK_DIR) + 1:]} ({human(size)})", flush=True)
         if dry:
             continue
         try:
@@ -1141,11 +1141,11 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
             if readonly(e):
                 raise
             errors.append(f"{rel}: {e}")
-            print(f"   FEHLER: {e}", file=sys.stderr)
+            print(f"   ERROR: {e}", file=sys.stderr)
 
     def remove(rel: str):
         p = ipod / rel
-        print(f"lösche {rel}")
+        print(f"deleting {rel}")
         if not dry and p.exists():
             p.unlink()
 
@@ -1185,7 +1185,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         if not dry:
             prune_dirs(entry["dir"])
     # pro Buch eine Playlist, damit man es im Auto gezielt starten kann
-    write_playlists(ipod, {f"Hörbuch - {title}": [rel for _, rel, _ in files if dry or (ipod / rel).is_file()]
+    write_playlists(ipod, {f"Audiobook - {title}": [rel for _, rel, _ in files if dry or (ipod / rel).is_file()]
                            for title, _, files in books.values()},
                     state.setdefault("playlists", {}).setdefault("books", []), dry)
     save_state()
@@ -1206,7 +1206,7 @@ class PocketCasts:
         r = self.s.post(self.API + "/user/login", timeout=60,
                         json={"email": self.cfg["email"], "password": self.cfg["password"], "scope": "webplayer"})
         if r.status_code in (400, 401):
-            raise PermissionError(f"Pocket-Casts-Login abgelehnt (HTTP {r.status_code})")
+            raise PermissionError(f"Pocket Casts login rejected (HTTP {r.status_code})")
         r.raise_for_status()
         self.cache["token"] = r.json()["token"]
 
@@ -1307,7 +1307,7 @@ def report_podcast_progress(pc: PocketCasts, partial: dict[str, int], known: dic
             e, pos = there.get(uuid, {}), partial[uuid]
             if e.get("playingStatus") == 3 or (e.get("playedUpTo") or 0) >= pos:
                 continue
-            print(f"angehört bis {human_time(pos)}: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
+            print(f"listened up to {human_time(pos)}: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
             if not dry:
                 pc.post("/sync/update_episode", {"uuid": uuid, "podcast": podcast, "position": pos, "status": 2})
 
@@ -1319,7 +1319,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
     print("\n── Podcasts (Pocket Casts) ──")
     source = pc_cfg.get("source", "up_next")
     if source not in ("up_next", "starred"):
-        return [f"Podcasts: unbekannte Quelle {source!r} (up_next oder starred)"]
+        return [f"Podcasts: unknown source {source!r} (up_next or starred)"]
     known = state["podcasts"]
     cache = state.setdefault("pocketcasts", {})
     pc = PocketCasts(pc_cfg, cache)
@@ -1335,7 +1335,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
             if pc_cfg.get("mark_played"):
                 played |= db_played
                 for uuid in sorted(played):
-                    print(f"gespielt: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
+                    print(f"played: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
                     if not dry:
                         pc.post("/sync/update_episode", {"uuid": uuid, "podcast": known[uuid]["podcast"], "status": 3})
                 if played and source == "up_next" and not dry:
@@ -1348,10 +1348,10 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                 save_state()
         episodes = [e for e in pc.episodes(source) if e["url"]]
     except PermissionError as e:
-        print(f"{e} – Podcasts übersprungen.", file=sys.stderr)
+        print(f"{e} – podcasts skipped.", file=sys.stderr)
         return [f"Podcasts: {e}"]
     except (OSError, requests.RequestException, ValueError) as e:
-        print(f"Pocket Casts nicht erreichbar ({e}) – Podcasts übersprungen.", file=sys.stderr)
+        print(f"Pocket Casts unreachable ({e}) – podcasts skipped.", file=sys.stderr)
         return [f"Podcasts: {e}"]
 
     # Podcastnamen und Dateigrößen aus den öffentlichen Podcastinfos
@@ -1366,7 +1366,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
     wanted = {}
     for e in episodes:
         info = podcasts[e["podcast"]]
-        name = info.get("title") or known.get(e["uuid"], {}).get("album") or "Unbekannt"
+        name = info.get("title") or known.get(e["uuid"], {}).get("album") or "Unknown"
         size = next((x.get("file_size") or 0 for x in info.get("episodes", []) if x["uuid"] == e["uuid"]), 0)
         ext = Path(urlparse(e["url"]).path).suffix.lower()
         ext = ext if ext in AUDIO_EXT else ".mp3"
@@ -1382,18 +1382,18 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
     stale = [uuid for uuid in known if uuid not in wanted]
     total = sum(t[4] for t in todo)
     free = shutil.disk_usage(ipod).free
-    print(f"Quelle {source!r}: {len(wanted)} Episoden. Zu kopieren: {len(todo)} ({human(total)}), "
-          f"zu löschen: {len(stale)}   frei auf iPod: {human(free)}")
+    print(f"Source {source!r}: {len(wanted)} episodes. To copy: {len(todo)} ({human(total)}), "
+          f"to delete: {len(stale)}   free on iPod: {human(free)}")
     if total > free:
-        print("Nicht genug Platz auf dem iPod – Podcasts übersprungen.", file=sys.stderr)
-        return errors + ["Podcasts: nicht genug Platz auf dem iPod"]
+        print("Not enough space on the iPod – podcasts skipped.", file=sys.stderr)
+        return errors + ["Podcasts: not enough space on the iPod"]
 
     def download(url: str, dst: Path):
         fetch(pc.s, url, dst)
 
     def remove(rel: str):
         p = ipod / rel
-        print(f"lösche {rel}")
+        print(f"deleting {rel}")
         if not dry and p.exists():
             p.unlink()
             try:
@@ -1405,7 +1405,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
     covers: dict[str, bytes | None] = {}
     with tempfile.TemporaryDirectory(prefix="navipod-") as stage:
         for i, (uuid, e, rel, tags, size) in enumerate(todo, 1):
-            print(f"[{i}/{len(todo)}] lade {rel[len(PODCAST_DIR) + 1:]}" + (f" ({human(size)})" if size else ""),
+            print(f"[{i}/{len(todo)}] downloading {rel[len(PODCAST_DIR) + 1:]}" + (f" ({human(size)})" if size else ""),
                   flush=True)
             if dry:
                 continue
@@ -1419,7 +1419,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                 try:
                     write_tags(tmp, tags, cover, dst.suffix)
                 except (mutagen.MutagenError, ValueError) as err:
-                    print(f"   Tags nicht geschrieben: {err}", file=sys.stderr)
+                    print(f"   Tags not written: {err}", file=sys.stderr)
                 atomic_copy(lambda part: shutil.copyfile(tmp, part), dst)
                 if cover and not (dst.parent / "cover.jpg").exists():
                     (dst.parent / "cover.jpg").write_bytes(cover)  # Rockbox liest Ordner-Cover
@@ -1432,7 +1432,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                 if readonly(err):
                     raise
                 errors.append(f"{rel}: {err}")
-                print(f"   FEHLER: {err}", file=sys.stderr)
+                print(f"   ERROR: {err}", file=sys.stderr)
             finally:
                 tmp.unlink(missing_ok=True)
 
@@ -1448,7 +1448,7 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
                     state.setdefault("playlists", {}).setdefault("podcasts", []), dry)
     save_state()
     if todo and not dry:
-        print("Tipp: Auf dem iPod Einstellungen → Allgemein → Datenbank → Jetzt aktualisieren.")
+        print("Tip: on the iPod, Settings → General Settings → Database → Update Now.")
     return errors
 
 
@@ -1458,8 +1458,8 @@ if __name__ == "__main__":
     except OSError as e:
         if not readonly(e):
             raise
-        print(f"\nAbgebrochen: Das Dateisystem des iPods ist nur lesbar ({e.filename}).\n"
-              "Der Kernel hat einen Fehler im Dateisystem gefunden (dmesg zeigt ihn). Reparieren:\n"
-              "  iPod aushängen, dann  sudo fsck.vfat -a -w /dev/sdX2  (Gerät mit lsblk prüfen)\n"
-              "Danach neu syncen.", file=sys.stderr)
+        print(f"\nAborted: the iPod's file system is read-only ({e.filename}).\n"
+              "The kernel found an error in the file system (dmesg shows it). To repair:\n"
+              "  unmount the iPod, then  sudo fsck.vfat -a -w /dev/sdX2  (check the device with lsblk)\n"
+              "Then sync again.", file=sys.stderr)
         sys.exit(SYNC_READONLY)

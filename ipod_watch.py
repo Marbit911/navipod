@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""ipod_watch: navipod starten, sobald der Rockbox-iPod angedockt wird (Windows und Linux).
+"""ipod_watch: start navipod as soon as the Rockbox iPod is docked (Windows and Linux).
 
-Läuft unsichtbar im Hintergrund (Windows: pythonw im Autostart, Linux: systemd-Benutzerdienst),
-prüft alle paar Sekunden die Laufwerke, startet beim Andocken einmal den kompletten Sync (und
-öffnet dazu ein Terminal, das den Fortschritt live zeigt, siehe SHOW_TERMINAL) und
-wirft den iPod danach aus, damit Rockbox den USB-Modus verlässt. Erst nach erneutem Andocken
-wird wieder gesynct.
+Runs invisibly in the background (Windows: pythonw in the startup folder, Linux: systemd user
+service), checks the drives every few seconds, runs the full sync once when the iPod is docked
+(and opens a terminal that shows the progress live, see SHOW_TERMINAL) and, with AUTO_EJECT,
+ejects the iPod afterwards so Rockbox leaves USB mode. It only syncs again after the iPod has
+been docked again.
 
-  py ipod_watch.py --install     # Autostart bei der Anmeldung einrichten und Wächter starten
-  py ipod_watch.py --uninstall   # Autostart entfernen
-  py ipod_watch.py               # Wächter im Vordergrund (zum Testen)
+  py ipod_watch.py --install     # set up autostart at login and start the watcher
+  py ipod_watch.py --uninstall   # remove autostart
+  py ipod_watch.py               # watcher in the foreground (for testing)
 
-Unter Linux entsprechend ./ipod_watch.py …
+On Linux use ./ipod_watch.py … accordingly.
 
-Logs: logs/watch.log und logs/sync-<Datum>.log neben diesem Skript.
+Logs: logs/watch.log and logs/sync-<date>.log next to this script.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def notify(title: str, msg: str):
             subprocess.run(["notify-send", "-a", "navipod", "-i", "multimedia-player", title, msg],
                            capture_output=True, timeout=30, check=True)
         except (OSError, subprocess.SubprocessError) as e:
-            log(f"Benachrichtigung fehlgeschlagen: {e}")
+            log(f"Notification failed: {e}")
         return
     ps = r"""
 $ErrorActionPreference = 'Stop'
@@ -79,7 +79,7 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
                        capture_output=True, timeout=30, check=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as e:
-        log(f"Benachrichtigung fehlgeschlagen: {e}")
+        log(f"Notification failed: {e}")
 
 
 def find_drive() -> str | None:
@@ -118,13 +118,13 @@ while ($true) {
 }
 $r.Close()
 Write-Host ''
-Read-Host 'Sync beendet – Enter schließt das Fenster' > $null
+Read-Host 'Sync finished – press Enter to close this window' > $null
 """
         cmds = [["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]]
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     else:
         sh = ('tail -n +1 -f --pid="$P2I_PID" "$P2I_LOG"; echo; '
-              'read -rp "Sync beendet – Enter schließt das Fenster. "')
+              'read -rp "Sync finished – press Enter to close this window. "')
         cmds = [["gnome-terminal", "--title=navipod", "--", "bash", "-c", sh],
                 ["x-terminal-emulator", "-e", "bash", "-c", sh],
                 ["xterm", "-T", "navipod", "-e", "bash", "-c", sh]]
@@ -139,7 +139,7 @@ Read-Host 'Sync beendet – Enter schließt das Fenster' > $null
             return
         except OSError:
             continue
-    log("Kein Terminal gefunden – Fortschritt nur im Sync-Log")
+    log("No terminal found – progress only in the sync log")
 
 
 def run_sync() -> int:
@@ -178,14 +178,14 @@ def eject_linux(mount: str) -> bool:
                 break
             time.sleep(1)
         else:
-            log(f"Aushängen fehlgeschlagen: {r.stderr.strip()}")
+            log(f"Unmount failed: {r.stderr.strip()}")
             return False
         r = run("udisksctl", "power-off", "-b", f"/dev/{disk}" if disk else part)
         if r.returncode != 0:
-            log(f"Abschalten fehlgeschlagen: {r.stderr.strip()}")
+            log(f"Power-off failed: {r.stderr.strip()}")
         return True  # ausgehängt ist er, abstecken ist damit sicher
     except (OSError, subprocess.SubprocessError) as e:
-        log(f"Auswerfen fehlgeschlagen: {e}")
+        log(f"Eject failed: {e}")
         return False
 
 
@@ -265,7 +265,7 @@ def single_instance():
             import fcntl
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        sys.exit("Wächter läuft schon.")
+        sys.exit("Watcher is already running.")
     return f
 
 
@@ -291,14 +291,14 @@ def remove_legacy():
             systemctl("disable", "--now", name + ".service")
             unit_file(name + ".service").unlink()
             systemctl("daemon-reload")
-            print(f"Alten Dienst {name} entfernt.")
+            print(f"Removed old service {name}.")
 
 
 def install_linux():
     # Benutzerdienst: startet mit der Anmeldung, läuft in der Sitzung (Benachrichtigungen, udisks)
     unit_file().parent.mkdir(parents=True, exist_ok=True)
     unit_file().write_text(f"""[Unit]
-Description=navipod: Sync beim Andocken des iPods
+Description=navipod: sync when the iPod is docked
 
 [Service]
 ExecStart="{sys.executable}" "{HERE / 'ipod_watch.py'}"
@@ -309,18 +309,18 @@ RestartSec=30
 [Install]
 WantedBy=default.target
 """, encoding="utf-8")
-    print(f"Dienst eingerichtet: {unit_file()}")
+    print(f"Service installed: {unit_file()}")
     systemctl("daemon-reload")
     if systemctl("enable", UNIT_NAME) or systemctl("restart", UNIT_NAME):
-        sys.exit("Dienst ließ sich nicht starten, siehe: systemctl --user status " + UNIT_NAME)
-    print("Wächter läuft. Log: " + str(LOG_DIR / "watch.log"))
+        sys.exit("Service could not be started, see: systemctl --user status " + UNIT_NAME)
+    print("Watcher running. Log: " + str(LOG_DIR / "watch.log"))
 
 
 def uninstall_linux():
     systemctl("disable", "--now", UNIT_NAME)
     unit_file().unlink(missing_ok=True)
     systemctl("daemon-reload")
-    print("Dienst gestoppt und entfernt.")
+    print("Service stopped and removed.")
 
 
 def install():
@@ -330,15 +330,15 @@ def install():
     # .pyw im Autostart-Ordner wird bei der Anmeldung ohne Fenster von pythonw ausgeführt
     startup_file().write_text(f"import runpy\nrunpy.run_path({str(HERE / 'ipod_watch.py')!r}, "
                               f"run_name='__main__')\n", encoding="utf-8")
-    print(f"Autostart eingerichtet: {startup_file()}")
+    print(f"Autostart set up: {startup_file()}")
     os.startfile(startup_file())
-    print("Wächter läuft. Log: " + str(LOG_DIR / "watch.log"))
+    print("Watcher running. Log: " + str(LOG_DIR / "watch.log"))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="navipod beim Andocken des iPods starten.")
-    ap.add_argument("--install", action="store_true", help="Autostart einrichten und Wächter starten")
-    ap.add_argument("--uninstall", action="store_true", help="Autostart entfernen")
+    ap = argparse.ArgumentParser(description="Start navipod when the iPod is docked.")
+    ap.add_argument("--install", action="store_true", help="set up autostart and start the watcher")
+    ap.add_argument("--uninstall", action="store_true", help="remove autostart")
     args = ap.parse_args()
     LOG_DIR.mkdir(exist_ok=True)
     if args.install:
@@ -349,54 +349,54 @@ def main():
         return uninstall_linux()
     if args.uninstall:
         startup_file().unlink(missing_ok=True)
-        return print("Autostart entfernt. Ein laufender Wächter endet bei der nächsten Abmeldung.")
+        return print("Autostart removed. A running watcher stops at the next logout.")
 
     lock = single_instance()  # noqa: F841 - muss offen bleiben
-    log("Wächter gestartet")
+    log("Watcher started")
     present, last, failed, retried = None, float("-inf"), False, False
     while True:
         drive = find_drive()
         in_cooldown = time.time() - last < COOLDOWN
         if drive and drive != present and in_cooldown and not (failed and not retried):
             # taucht direkt nach dem Auswerfen wieder auf (Dock): nicht gleich nochmal syncen
-            log(f"iPod wieder auf {drive}, letzter Sync ist keine {COOLDOWN // 60} Minuten her – übersprungen")
-            notify("navipod", f"Sync übersprungen – der letzte ist keine {COOLDOWN // 60} Minuten her.")
+            log(f"iPod back on {drive}, last sync was less than {COOLDOWN // 60} minutes ago – skipped")
+            notify("navipod", f"Sync skipped – the last one was less than {COOLDOWN // 60} minutes ago.")
         elif drive and drive != present:
             # nach einem Sync mit Fehlern darf innerhalb der Sperre genau ein Wiederholungs-Sync laufen
             retried = in_cooldown
-            log(f"iPod erkannt auf {drive}, Sync startet" + (" (Wiederholung nach Fehlern)" if retried else ""))
-            notify("navipod", "iPod erkannt – Sync läuft, bitte nicht abstecken.")
+            log(f"iPod detected on {drive}, starting sync" + (" (retry after errors)" if retried else ""))
+            notify("navipod", "iPod detected – syncing, please do not unplug.")
             time.sleep(SETTLE)
             try:
                 rc = run_sync()
-                result = ("Sync fertig" if rc == 0 else
-                          "Dateisystem des iPods ist beschädigt und nur lesbar – bitte fsck ausführen"
-                          if rc == SYNC_READONLY else f"Sync mit Fehlern beendet (Code {rc})")
+                result = ("Sync finished" if rc == 0 else
+                          "The iPod's file system is damaged and read-only – please run fsck"
+                          if rc == SYNC_READONLY else f"Sync finished with errors (code {rc})")
                 # ein kaputtes Dateisystem repariert auch ein zweiter Lauf nicht
                 failed = rc not in (0, SYNC_BUSY, SYNC_READONLY)
             except OSError as e:
-                rc, result = None, "Sync konnte nicht starten"
+                rc, result = None, "Sync could not start"
                 log(f"{result}: {e}")
                 failed = True
             if rc == SYNC_BUSY:
                 # ein Sync von Hand läuft noch: nicht auswerfen, sonst bricht er mittendrin ab
-                log("Es läuft schon ein Sync von Hand – iPod bleibt eingehängt")
-                notify("navipod", "Es läuft schon ein Sync von Hand – bitte danach selbst auswerfen.")
+                log("A manual sync is already running – iPod stays mounted")
+                notify("navipod", "A manual sync is already running – please eject the iPod yourself afterwards.")
                 present = drive
                 time.sleep(POLL)
                 continue
             if rc is not None:
-                log(result if rc == 0 else result + ", siehe Sync-Log")
+                log(result if rc == 0 else result + ", see sync log")
             last = time.time()
             if not AUTO_EJECT:
-                notify("navipod", f"{result}. Bitte iPod von Hand auswerfen.")
+                notify("navipod", f"{result}. Please eject the iPod manually.")
             elif (eject(drive) and gone(drive)) or eject_shell(drive):
-                log("iPod ausgeworfen")
-                notify("navipod", f"{result}. iPod ausgeworfen, du kannst ihn abstecken.")
+                log("iPod ejected")
+                notify("navipod", f"{result}. iPod ejected, you can unplug it.")
             else:
-                log("Auswerfen fehlgeschlagen, Laufwerk noch da – nächster Sync erst nach Ab- und Anstecken")
-                notify("navipod", f"{result}. Auswerfen fehlgeschlagen – bitte von Hand auswerfen "
-                                    "und abstecken.")
+                log("Eject failed, drive still present – next sync only after unplugging and replugging")
+                notify("navipod", f"{result}. Eject failed – please eject manually "
+                                    "and unplug.")
         present = drive
         time.sleep(POLL)
 
