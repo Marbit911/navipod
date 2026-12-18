@@ -18,12 +18,14 @@ Konfiguration: config.json im selben Ordner wie dieses Skript
     "audiobookshelf": {                          # optional, Hörbücher
       "server_url": "https://abs.example.com",
       "token": "...",                            # ABS API-Key
-      "collection": "iPod"                       # optional, Standard "iPod"
+      "collection": "iPod",                      # optional, Standard "iPod"
+      "progress": true                           # optional, RockWheel-Hörzeit -> ABS (Standard an)
     },
     "pocketcasts": {                             # optional, Podcasts
       "email": "...", "password": "...",
       "source": "up_next",                       # optional, oder "starred"
-      "mark_played": true                        # optional, Rockbox-playback.log -> gespielt
+      "mark_played": true,                       # optional, zu Ende gehört -> gespielt
+      "progress": true                           # optional, Position angefangener Episoden (Standard an)
     },
     "scrobble": true,                            # optional, Rockbox-playback.log -> Navidrome (Standard an)
     "lastfm": {"api_key": "...", "api_secret": "..."}  # optional, playback.log -> Last.fm
@@ -44,10 +46,12 @@ import re
 import secrets
 import shutil
 import string
+import struct
 import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -379,6 +383,11 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+def human_time(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}"
+
+
 # ── Scrobbeln (Rockbox-playback.log -> Navidrome und Last.fm) ───────────
 
 class LastFM:
@@ -448,6 +457,42 @@ class LastFM:
 def log_rel(path: str) -> str:
     """Pfad aus dem Rockbox-Log relativ zum iPod. Rockbox schreibt mal /Music/…, mal /<HDD0>/Music/…"""
     return re.sub(r"^/<HDD0>", "", path).lstrip("/")
+
+
+RW_MAGIC = 0x52574403  # "\x03DWR": Datenbank von RockWheel 2.x
+CLOCK_OK = 1577836800  # Zeitstempel davor (vor 2020): Uhr des iPods war verstellt
+
+
+def rockwheel_db(ipod: Path) -> dict[str, dict]:
+    """Laufzeitdaten aus der RockWheel-Datenbank, nach Pfad (casefold, FAT) relativ zum iPod:
+    {length, playcount, playtime, lastplayed, elapsed, heard, when} – Zeiten in ms, lastplayed und when
+    als Unix-Zeit. elapsed ist die Fortsetzposition und 0, wenn die Datei zu Ende lief. RockWheel zählt
+    playtime und lastplayed erst, wenn eine Datei zu Ende lief; bei der angefangenen steht nur elapsed.
+    Darum heard = playtime + elapsed (wächst mit jedem Hören) und when = lastplayed, ersatzweise der
+    Zeitpunkt, an dem RockWheel die Datenbank zuletzt geschrieben hat.
+    database_idx.tcd: 32 Byte Kopf (Magic, Größe, Anzahl, …, Kopfgröße, Eintragsgröße), dann je Datei
+    26 Zahlen wie beim Rockbox-Tagcache; die Pfade stehen in database_4.tcd (Länge, ID, Text)."""
+    try:
+        idx = (ipod / ".rockbox" / "database_idx.tcd").read_bytes()
+        names = (ipod / ".rockbox" / "database_4.tcd").read_bytes()
+        written = int((ipod / ".rockbox" / "database_idx.tcd").stat().st_mtime)
+    except OSError:
+        return {}
+    magic, _, count, *_, head, size = struct.unpack_from("<8I", idx)
+    if magic != RW_MAGIC or size != 104:
+        print("RockWheel-Datenbank in unbekanntem Format – Hörfortschritt wird nicht gemeldet.", file=sys.stderr)
+        return {}
+    db = {}
+    for k in range(min(count, (len(idx) - head) // size)):
+        f = struct.unpack_from("<26I", idx, head + k * size)
+        if f[25] & 1 or f[4] + 8 > len(names):  # gelöscht
+            continue
+        n = struct.unpack_from("<I", names, f[4])[0]
+        path = names[f[4] + 8:f[4] + 8 + n].split(b"\0")[0].decode("utf-8", "replace")
+        db[log_rel("/" + path.lstrip("/")).casefold()] = {
+            "length": f[14], "playcount": f[15], "playtime": f[17], "lastplayed": f[18], "elapsed": f[21],
+            "heard": f[17] + f[21], "when": f[18] if f[18] > CLOCK_OK and not f[21] else written}
+    return db
 
 
 def read_plays(ipod: Path) -> list[tuple[str, int, int, int, str]]:
@@ -960,6 +1005,75 @@ def sync_music(args, cfg: dict, ipod: Path, state: dict, save_state) -> list[str
 
 # ── Hörbücher (Audiobookshelf) ──────────────────────────────────────────
 
+def book_sessions(durations: dict, db: dict, seen: dict) -> list[tuple[dict, dict]]:
+    """Hörsitzungen aus der RockWheel-Datenbank: pro Buch und Tag die seit dem letzten Sync
+    dazugekommene Hörzeit, dazu die Position im Buch nach dem zuletzt an dem Tag gehörten Kapitel.
+    Liefert (Sitzung für ABS, {Datei: Hörzeit-Zähler}) nach Zeit sortiert. Ist der Zähler gesunken
+    (zurückgespult oder Datenbank neu aufgebaut), zählt erst, was danach dazukommt: das steht in der
+    Sitzung mit None statt einer Sitzung."""
+    out, reset = [], {}
+    for bid, files in durations.items():
+        days, start = {}, 0.0
+        for rel, dur in files:
+            e = db.get(rel.casefold())
+            gained = e["heard"] - seen.get(rel, 0) if e else 0
+            if gained < 0:
+                reset[rel] = e["heard"]
+            if gained > 0:
+                when = e["when"]
+                d = days.setdefault(time.strftime("%Y-%m-%d", time.localtime(when)),
+                                    {"ms": 0, "when": 0, "pos": 0.0, "files": {}})
+                d["ms"] += gained
+                d["files"][rel] = e["heard"]
+                if when >= d["when"]:
+                    # elapsed 0 heißt: Kapitel zu Ende gehört, weiter geht es mit dem nächsten
+                    d["when"], d["pos"] = when, start + (e["elapsed"] / 1000 if e["elapsed"] else dur)
+            start += dur
+        for day, d in days.items():
+            # Datum selbst mitschicken, sonst datiert ABS nach der Zeitzone des Servers
+            weekday = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+                       "Sunday")[time.localtime(d["when"]).tm_wday]
+            out.append(({"id": str(uuid.uuid4()), "libraryItemId": bid, "mediaType": "book",
+                         "date": day, "dayOfWeek": weekday,
+                         "playMethod": 3, "mediaPlayer": "navipod", "currentTime": round(d["pos"], 1),
+                         "startTime": max(0.0, round(d["pos"] - d["ms"] / 1000, 1)),
+                         "timeListening": round(d["ms"] / 1000), "startedAt": d["when"] * 1000 - d["ms"],
+                         "updatedAt": d["when"] * 1000}, d["files"]))
+    return sorted(out, key=lambda x: x[0]["updatedAt"]) + ([(None, reset)] if reset else [])
+
+
+def report_books(s: requests.Session, url: str, books: dict, durations: dict, ipod: Path,
+                 state: dict, save_state, dry: bool):
+    """Gehörtes als lokale Hörsitzungen an ABS melden, wie es die Handy-App nach Offline-Hören tut.
+    Die Hörzeit zählt dann in der Statistik; den Fortschritt übernimmt ABS nur, wenn er neuer ist
+    als der vorhandene (z. B. am Handy weitergehört)."""
+    seen = state.setdefault("abs", {}).setdefault("played", {})  # Datei -> Hörzeit-Zähler beim letzten Melden
+    sessions = book_sessions(durations, rockwheel_db(ipod), seen)
+    if sessions and sessions[-1][0] is None:
+        reset = sessions.pop()[1]
+        if not dry:
+            seen.update(reset)
+    for sess, _ in sessions:
+        print(f"gehört: {books[sess['libraryItemId']][0]} – {human_time(sess['timeListening'])} am "
+              f"{time.strftime('%d.%m.', time.localtime(sess['updatedAt'] / 1000))}, "
+              f"Position {human_time(sess['currentTime'])}")
+    if dry:
+        return
+    if not sessions:
+        return save_state()
+    r = s.post(url + "/api/session/local-all", timeout=120, json={
+        "deviceInfo": {"deviceId": "navipod", "clientName": "navipod", "manufacturer": "Apple", "model": "iPod"},
+        "sessions": [sess for sess, _ in sessions]})
+    r.raise_for_status()
+    ok = {x["id"] for x in r.json().get("results", []) if x.get("success")}
+    for sess, files in sessions:
+        if sess["id"] in ok:
+            seen.update(files)
+        else:
+            print(f"   ABS hat die Sitzung für {books[sess['libraryItemId']][0]} abgelehnt", file=sys.stderr)
+    save_state()
+
+
 def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) -> list[str]:
     """Alle Bücher der ABS-Sammlung (Standard "iPod") nach /Audiobooks/<Autor>/<Titel>/ kopieren.
     Bücher, die aus der Sammlung entfernt wurden, werden vom iPod gelöscht. Dateien bleiben unverändert."""
@@ -969,6 +1083,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
     url = abs_cfg["server_url"].rstrip("/")
     name = abs_cfg.get("collection", "iPod")
     known = state["books"]
+    errors = []
 
     r = s.get(url + "/api/collections", timeout=60)
     r.raise_for_status()
@@ -978,7 +1093,7 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
         return []
 
     # Plan: welche Dateien gehören wohin
-    books = {}
+    books, durations = {}, {}
     for b in coll["books"]:
         r = s.get(f"{url}/api/items/{b['id']}", params={"expanded": 1}, timeout=60)
         r.raise_for_status()
@@ -990,6 +1105,17 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
                  for f in sorted(item["media"].get("audioFiles", []), key=lambda f: f["index"])
                  if not f.get("exclude")]
         books[item["id"]] = (meta.get("title", "?"), folder, files)
+        durations[item["id"]] = [(f"{folder}/{safe(f['metadata']['filename'])}", f.get("duration") or 0)
+                                 for f in sorted(item["media"].get("audioFiles", []), key=lambda f: f["index"])
+                                 if not f.get("exclude")]
+
+    # Rückweg zuerst: auf dem iPod Gehörtes als Hörsitzungen an ABS (Statistik und Fortschritt)
+    if abs_cfg.get("progress", True):
+        try:
+            report_books(s, url, books, durations, ipod, state, save_state, dry)
+        except (requests.RequestException, ValueError, KeyError) as e:
+            print(f"Hörfortschritt nicht gemeldet: {e}", file=sys.stderr)
+            errors.append(f"Hörfortschritt (ABS): {e}")
 
     todo = [(bid, ino, rel, size) for bid, (_, _, files) in books.items() for ino, rel, size in files
             if not ((ipod / rel).is_file() and (ipod / rel).stat().st_size == size)]
@@ -1005,7 +1131,6 @@ def sync_books(abs_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) ->
     def download(path: str, dst: Path, **params):
         fetch(s, url + path, dst, **params)
 
-    errors = []
     for i, (bid, ino, rel, size) in enumerate(todo, 1):
         print(f"[{i}/{len(todo)}] kopiere {rel[len(BOOK_DIR) + 1:]} ({human(size)})", flush=True)
         if dry:
@@ -1153,6 +1278,40 @@ def played_from_log(ipod: Path, offsets: dict, by_path: dict) -> tuple[set[str],
     return played, new_offsets
 
 
+def podcast_plays(known: dict, db: dict, seen: dict) -> tuple[set[str], dict[str, int], dict]:
+    """Aus der RockWheel-Datenbank: Episoden, die seit dem letzten Sync zu Ende gehört wurden,
+    und angefangene mit ihrer Position in Sekunden. Dazu der neue Stand für den State."""
+    played, partial, now_seen = set(), {}, {}
+    for uuid, v in known.items():
+        e = db.get(v["path"].casefold())
+        if not e or not e["heard"] or [e["playcount"], e["heard"]] == seen.get(uuid):
+            continue
+        now_seen[uuid] = [e["playcount"], e["heard"]]
+        count_before = seen.get(uuid, [0])[0]
+        if e["length"] and (e["elapsed"] >= 0.9 * e["length"] or (not e["elapsed"] and e["playcount"] > count_before)):
+            played.add(uuid)
+        elif e["elapsed"] >= 30_000:
+            partial[uuid] = e["elapsed"] // 1000
+    return played, partial, now_seen
+
+
+def report_podcast_progress(pc: PocketCasts, partial: dict[str, int], known: dict, dry: bool):
+    """Position angefangener Episoden an Pocket Casts. Nur vorwärts: Steht die Episode in Pocket Casts
+    schon weiter oder ist sie dort gespielt (z. B. am Handy weitergehört), bleibt es dabei."""
+    by_podcast = {}
+    for uuid in partial:
+        by_podcast.setdefault(known[uuid]["podcast"], []).append(uuid)
+    for podcast, uuids in by_podcast.items():
+        there = {e["uuid"]: e for e in pc.post("/user/podcast/episodes", {"uuid": podcast}).get("episodes", [])}
+        for uuid in uuids:
+            e, pos = there.get(uuid, {}), partial[uuid]
+            if e.get("playingStatus") == 3 or (e.get("playedUpTo") or 0) >= pos:
+                continue
+            print(f"angehört bis {human_time(pos)}: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
+            if not dry:
+                pc.post("/sync/update_episode", {"uuid": uuid, "podcast": podcast, "position": pos, "status": 2})
+
+
 def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) -> list[str]:
     """Episoden aus Up Next (oder "starred") nach /Podcasts/<Podcast>/<Datum> – <Titel>.<ext> laden.
     Episoden, die nicht mehr in der Quelle sind, werden vom iPod gelöscht. Mit "mark_played"
@@ -1168,17 +1327,24 @@ def sync_podcasts(pc_cfg: dict, ipod: Path, state: dict, save_state, dry: bool) 
 
     try:
         # Rückweg zuerst, damit gespielte Episoden noch im selben Lauf vom iPod verschwinden
-        if pc_cfg.get("mark_played"):
+        if pc_cfg.get("mark_played") or pc_cfg.get("progress", True):
             by_path = {v["path"]: uuid for uuid, v in known.items()}
             played, offsets = played_from_log(ipod, cache.get("log", {}), by_path)
-            for uuid in sorted(played):
-                print(f"gespielt: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
-                if not dry:
-                    pc.post("/sync/update_episode", {"uuid": uuid, "podcast": known[uuid]["podcast"], "status": 3})
-            if played and source == "up_next" and not dry:
-                pc.post("/up_next/remove", {"version": 2, "uuids": sorted(played)})
+            seen = cache.setdefault("played", {})  # Episode -> [Wiedergaben, Hörzeit-Zähler] beim letzten Melden
+            db_played, partial, now_seen = podcast_plays(known, rockwheel_db(ipod), seen)
+            if pc_cfg.get("mark_played"):
+                played |= db_played
+                for uuid in sorted(played):
+                    print(f"gespielt: {known[uuid]['path'][len(PODCAST_DIR) + 1:]}")
+                    if not dry:
+                        pc.post("/sync/update_episode", {"uuid": uuid, "podcast": known[uuid]["podcast"], "status": 3})
+                if played and source == "up_next" and not dry:
+                    pc.post("/up_next/remove", {"version": 2, "uuids": sorted(played)})
+            if pc_cfg.get("progress", True):
+                report_podcast_progress(pc, {u: p for u, p in partial.items() if u not in played}, known, dry)
             if not dry:
                 cache["log"] = offsets
+                seen.update(now_seen)
                 save_state()
         episodes = [e for e in pc.episodes(source) if e["url"]]
     except PermissionError as e:

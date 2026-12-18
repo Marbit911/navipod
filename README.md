@@ -99,6 +99,25 @@ So funktioniert der Sync:
 
 Rockbox: Einstellungen → Wiedergabe → Automatisch fortsetzen → Benutzerdefiniert: `/Audiobooks/`.
 
+### Gehörtes an Audiobookshelf zurückmelden
+
+Vor dem Kopieren liest das Skript die Datenbank von RockWheel (`/.rockbox/database_idx.tcd`). Dort steht
+pro Datei, wie lange sie insgesamt gehört wurde, wann zuletzt und an welcher Stelle sie fortgesetzt wird.
+Daraus wird pro Buch und Tag eine Hörsitzung an ABS geschickt, wie es die Handy-App nach Offline-Hören tut:
+
+- Die Hörzeit zählt in der ABS-Statistik (gesamt, pro Tag, pro Buch).
+- Der Fortschritt im Buch wird übernommen, aber nur, wenn er neuer ist als der in ABS. Wer zwischendurch am
+  Handy weitergehört hat, wird nicht zurückgesetzt. Am Ende des Buchs markiert ABS es nach seinen
+  Bibliothekseinstellungen als fertig.
+- Gemeldet wird nur, was seit dem letzten Sync dazugekommen ist (Stand im State). Beim ersten Mal kommt
+  alles, was RockWheel bisher gezählt hat.
+- RockWheel trägt Hörzeit und Datum erst ein, wenn ein Kapitel zu Ende gehört ist. Für das angefangene
+  Kapitel zählt die Position; als Datum gilt dann, wann RockWheel die Datenbank zuletzt geschrieben hat.
+- Im Probelauf (`-n`) wird nur angezeigt, was gemeldet würde. Abschalten: `"progress": false` im
+  `audiobookshelf`-Abschnitt.
+- Das Format der RockWheel-Datenbank ist nicht dokumentiert (ausgelesen für RockWheel 2.2.1). Erkennt das
+  Skript es nicht, meldet es nichts und sagt das.
+
 ## Podcasts aus Pocket Casts
 
 Alle Episoden aus „Up Next“ (oder alternativ den markierten Episoden) landen als
@@ -109,7 +128,7 @@ In `config.json`:
 "pocketcasts": {"email": "<E-Mail>", "password": "<Passwort>", "source": "up_next", "mark_played": true}
 ```
 
-`source` ist optional: `up_next` (Standard) oder `starred`. `mark_played` ist optional, siehe unten.
+`source` ist optional: `up_next` (Standard) oder `starred`. `mark_played` und `progress` sind optional, siehe unten.
 
 So funktioniert der Sync:
 
@@ -118,15 +137,19 @@ So funktioniert der Sync:
 - Pocket Casts hat keine offizielle API. Das Skript nutzt die inoffizielle Web-Player-API, die sich jederzeit ändern kann.
 - Nach dem ersten Login wird der Token in `/.navipod.json` auf dem iPod gespeichert und erst neu geholt, wenn er abläuft.
 
-### Gehörtes an Pocket Casts zurückmelden (`"mark_played": true`)
+### Gehörtes an Pocket Casts zurückmelden
 
-Das Skript liest `/.rockbox/playback.log` auf dem iPod. Episoden, die dort zu mindestens 90 % gespielt
-wurden, werden in Pocket Casts als gespielt markiert und (bei `up_next`) aus Up Next entfernt.
-Im selben Lauf verschwinden sie dann auch vom iPod. Wie weit das Log schon gelesen wurde, steht im
-State, so wird nichts doppelt verarbeitet. Bei `starred` bleibt der Stern gesetzt, die Episode bleibt also
-auf dem iPod, bis du den Stern entfernst.
+Das Skript liest die Datenbank von RockWheel (siehe Hörbücher) und, falls vorhanden, Rockbox' `/.rockbox/playback.log`.
 
-Dafür muss das Log in Rockbox eingeschaltet sein: Einstellungen → Wiedergabe → Protokollierung (Logging) → An.
+- **Fertig gehört** (`"mark_played": true`): Episoden, die zu Ende gehört wurden (im `playback.log`: mindestens
+  90 %), werden in Pocket Casts als gespielt markiert und (bei `up_next`) aus Up Next entfernt. Im selben
+  Lauf verschwinden sie dann auch vom iPod. Bei `starred` bleibt der Stern gesetzt, die Episode bleibt also
+  auf dem iPod, bis du den Stern entfernst.
+- **Angefangen** (Standard an, abschalten mit `"progress": false`): Die Position wird an Pocket Casts
+  gemeldet, damit die App dort weitermacht. Nur vorwärts: Steht die Episode in Pocket Casts schon weiter
+  oder ist sie dort gespielt, bleibt es dabei. Unter 30 Sekunden zählt nicht.
+- Was schon gemeldet wurde, steht im State, so wird nichts doppelt verarbeitet.
+- Pocket Casts' Hörstatistik lässt sich über die API nicht füllen.
 
 ## Im Auto (Dock-Anschluss, z. B. Audi MMI)
 
