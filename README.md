@@ -1,3 +1,5 @@
+<img width="1000" height="300" alt="navipod" src="https://github.com/user-attachments/assets/c6eecdee-f3c5-4e6e-9c6e-c25ff7498435" />
+
 # navipod
 
 Syncs a Navidrome music library to a Rockbox iPod, optionally along with audiobooks from Audiobookshelf and podcasts from Pocket Casts.
