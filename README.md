@@ -1,4 +1,5 @@
-<img width="1000" height="300" alt="navipod" src="https://github.com/user-attachments/assets/c6eecdee-f3c5-4e6e-9c6e-c25ff7498435" />
+<img width="1000" height="300" alt="navipod Logo" src="https://github.com/user-attachments/assets/5cc8cd61-5e2f-4b25-b407-3e5e2b0346e7" />
+
 
 # navipod
 
