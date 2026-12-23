@@ -9,6 +9,8 @@ The metadata comes from Navidrome and is written into the files on the iPod duri
 - `config.json`: Navidrome address and login, path to a local copy of the music folder, ABS and Pocket Casts access if used (confidential, do not share)
 - `/.navipod.json` on the iPod: which files came from the script (music, books, podcasts), the Pocket Casts token and how far the Rockbox logs have been read
 
+<img width="1920" height="1080" alt="NaviPod" src="https://github.com/user-attachments/assets/2903d239-ad27-47d5-8b0c-5f2395794683" />
+
 ## Setting up Navidrome
 
 In `config.json`:
